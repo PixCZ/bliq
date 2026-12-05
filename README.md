@@ -5,8 +5,12 @@ A lightweight, Metal-accelerated Quake / Yakuake drop-down terminal for macOS th
 ## Installation (Homebrew)
 
 ```sh
+brew tap PixCZ/tap
+brew trust --formula pixcz/tap/bliq
 brew install PixCZ/tap/bliq
 ```
+
+Homebrew 7 and newer loads formulae from third-party taps only after you trust them, hence the `brew trust` step; it trusts just the `bliq` formula, not the whole tap.
 
 Homebrew compiles bliq from source directly on your machine (automatically installing `rust` as a build dependency), so the resulting app stays Gatekeeper-clean without quarantine warnings.
 
@@ -26,6 +30,10 @@ Optional post-install steps:
   ```
 
 To build from source or develop locally, see [BUILDING.md](BUILDING.md).
+
+### Why only Homebrew
+
+I chose Homebrew on purpose, and there is no DMG. A downloadable app has to be signed and notarized by Apple, otherwise macOS Gatekeeper blocks it, and that requires a paid Apple Developer Program membership. For a project this small I am not going to pay Apple for that. Homebrew builds bliq from source on your own Mac, so nothing needs Apple's signature, which makes it the only practical way to distribute the app.
 
 ## Linux Habits That Keep Working
 

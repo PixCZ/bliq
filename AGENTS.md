@@ -47,6 +47,7 @@ Core invariants:
 | `scripts/check.sh`            | Verification gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`) |
 | `scripts/bundle-app.sh`       | Builds signed `bliq.app` bundle + `.icns` icon and optional `/Applications` |
 | `packaging/homebrew/bliq.rb`  | Source-build Homebrew formula (`bliq.app`, `bin/bliq`, `brew services`)     |
+| `.github/workflows/`          | CI (`check.sh` + release build) and release (GitHub Release + SBOM)         |
 | `.claude/rules/code-style.md` | Style, lint policy, UI paint-path, and file-layout conventions              |
 | `.claude/rules/testing.md`    | Verification commands, test scope, and isolation rules                      |
 
@@ -90,8 +91,12 @@ Follow Ponytail minimalism and `storytold/artcraft` discipline:
   1. Check crate updates (`cargo update --dry-run --verbose` and direct deps in `Cargo.toml` via
      `cargo info`), apply compatible/supported updates, and bump `version` in `Cargo.toml`.
   2. Verify with `./scripts/check.sh` and `cargo build --release --locked`.
-  3. Commit on `main`, create annotated tag `vX.Y.Z`, push `main` + `vX.Y.Z` to `PixCZ/bliq`, and
-     publish a GitHub Release (`gh release create vX.Y.Z --repo PixCZ/bliq ...`).
+  3. Commit on `main`, create annotated tag `vX.Y.Z`, and push `main` + `vX.Y.Z` to `PixCZ/bliq`.
+     The tag triggers `.github/workflows/release.yml`, which creates the GitHub Release (if missing)
+     and attaches the CycloneDX SBOM `bliq-X.Y.Z.sbom.json`. Release notes always say that
+     installation is via Homebrew only (`brew tap PixCZ/tap`, `brew trust --formula
+     pixcz/tap/bliq`, `brew install PixCZ/tap/bliq`; no DMG); keep that when
+     editing notes or creating a release by hand.
   4. Compute the release tarball SHA-256:
      `curl -fsSL https://github.com/PixCZ/bliq/archive/refs/tags/vX.Y.Z.tar.gz | shasum -a 256`
   5. Update `url` and `sha256` in `Formula/bliq.rb` in `PixCZ/homebrew-tap` (keep

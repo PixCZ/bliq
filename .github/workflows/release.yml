@@ -1,0 +1,75 @@
+# Release for a pushed tag (or a chosen existing tag via workflow_dispatch):
+# - creates the GitHub Release if it does not exist yet, with the Homebrew install instructions
+#   (Homebrew is the only distribution channel; there is no DMG),
+# - attaches a CycloneDX SBOM (`bliq-<version>.sbom.json`) of what the macOS build links. Cargo.lock
+#   (which GitHub's own alerts read) also lists crates of other platforms.
+# Nothing is compiled here: `cargo cyclonedx` reads `cargo metadata` only, so no build script runs in
+# the job that holds the write token. Actions are pinned to commit SHAs.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)attach the SBOM to, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the release and upload the SBOM
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # Pinned and --locked, so a new release of the tool or its dependencies cannot change this job.
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --version 0.5.10 --locked
+
+      # One file per binary next to Cargo.toml (`bliq_bin.cdx.json`); renamed to the release name.
+      - name: SBOM
+        run: |
+          cargo cyclonedx --format json --describe binaries --target aarch64-apple-darwin
+          mv bliq_bin.cdx.json "bliq-${TAG#v}.sbom.json"
+
+      - name: Create release if missing
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG exists; keeping its notes."
+            exit 0
+          fi
+          cat > notes.md <<'EOF'
+          ## Install
+
+          ```sh
+          brew tap PixCZ/tap
+          brew trust --formula pixcz/tap/bliq
+          brew install PixCZ/tap/bliq
+          ```
+
+          Upgrade with `brew upgrade bliq`. Homebrew is the only way bliq is distributed: it builds
+          the app from source on your Mac, so there is no DMG and no Gatekeeper warning.
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "bliq $TAG" --notes-file notes.md --generate-notes
+
+      - name: Attach SBOM
+        run: gh release upload "$TAG" "bliq-${TAG#v}.sbom.json" --repo "$GITHUB_REPOSITORY" --clobber
