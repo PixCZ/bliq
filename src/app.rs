@@ -64,6 +64,7 @@ pub enum UserEvent {
 pub enum ContextAction {
     Copy,
     Paste,
+    PasteSelection,
     ClearScrollback,
     NewTab,
     SplitRight,
@@ -635,7 +636,7 @@ impl QuakeApp {
         self.paste_text(&text);
     }
 
-    fn handle_middle_click_paste(&mut self) {
+    fn handle_paste_selection(&mut self) {
         #[cfg(target_os = "macos")]
         let current_count = macos::clipboard_change_count();
         #[cfg(not(target_os = "macos"))]
@@ -662,6 +663,7 @@ impl QuakeApp {
         match action {
             ContextAction::Copy => self.handle_copy_action(),
             ContextAction::Paste => self.handle_paste_action(),
+            ContextAction::PasteSelection => self.handle_paste_selection(),
             ContextAction::ClearScrollback => {
                 if let Some(tab) = self.tabs.active_tab_mut() {
                     tab.clear_scrollback();
@@ -1392,7 +1394,7 @@ impl QuakeApp {
             && in_terminal
             && self.config.middle_click_paste
         {
-            self.handle_middle_click_paste();
+            self.handle_paste_selection();
             return;
         }
 
@@ -1595,11 +1597,6 @@ impl QuakeApp {
             triple_rgba(pal.tab_bar_bg, alpha),
         );
 
-        let active_cold_lines = summaries
-            .iter()
-            .find(|s| s.is_active)
-            .map_or(0, |s| s.cold_lines);
-
         let text_y = bar_y + ((layout.tab_bar_h - cell_h) * 0.5).floor();
         let btn_pad_x = (8.0 * scale).round();
         let btn_gap = (6.0 * scale).round();
@@ -1698,7 +1695,7 @@ impl QuakeApp {
             action: UiAction::NewTab,
         });
 
-        // Right-aligned controls: ▲ Hide, Settings, disk badge
+        // Right-aligned controls: ▲ Hide, ⚙ Settings
         let mut right_x = surf_w as f32 - (8.0 * scale).round();
         let hide_w = cell_w + btn_pad_x * 1.5;
         right_x -= hide_w;
@@ -1727,8 +1724,7 @@ impl QuakeApp {
         });
 
         right_x -= btn_gap;
-        let settings_label = "Settings";
-        let settings_w = (settings_label.len() as f32) * cell_w + btn_pad_x * 2.0;
+        let settings_w = cell_w + btn_pad_x * 1.5;
         right_x -= settings_w;
         GpuState::push_rect(
             &mut self.instances,
@@ -1744,8 +1740,8 @@ impl QuakeApp {
         );
         gpu.push_text(
             &mut self.instances,
-            settings_label,
-            [right_x + btn_pad_x, text_y],
+            "⚙",
+            [right_x + btn_pad_x * 0.75, text_y],
             false,
             false,
             fg_default,
@@ -1757,21 +1753,6 @@ impl QuakeApp {
             h: btn_h,
             action: UiAction::ToggleSettings,
         });
-
-        if active_cold_lines > 0 {
-            right_x -= btn_gap * 2.0;
-            let badge = format!("disk: {active_cold_lines} ln");
-            let badge_w = (badge.len() as f32) * cell_w;
-            right_x -= badge_w;
-            gpu.push_text(
-                &mut self.instances,
-                &badge,
-                [right_x, text_y],
-                false,
-                false,
-                TEXT_MUTED,
-            );
-        }
 
         let bg_rgb = triple_rgb_f64(pal.bg);
         let clear = [
@@ -2470,6 +2451,8 @@ fn setup_menus(
 
     let ctx_copy = MenuItem::new("Copy", true, None);
     let ctx_paste = MenuItem::new("Paste", true, None);
+    // Middle-click paste for trackpads, which have no middle button.
+    let ctx_paste_sel = MenuItem::new("Paste Selection", true, None);
     let ctx_clear = MenuItem::new("Clear Scrollback", true, None);
     let ctx_new_tab = MenuItem::new("New Tab", true, None);
     let ctx_split = MenuItem::new("Split Pane", true, None);
@@ -2485,6 +2468,7 @@ fn setup_menus(
 
     let c_copy_id = ctx_copy.id().clone();
     let c_paste_id = ctx_paste.id().clone();
+    let c_paste_sel_id = ctx_paste_sel.id().clone();
     let c_clear_id = ctx_clear.id().clone();
     let c_new_id = ctx_new_tab.id().clone();
     let c_split_id = ctx_split.id().clone();
@@ -2501,6 +2485,7 @@ fn setup_menus(
         .append_items(&[
             &ctx_copy,
             &ctx_paste,
+            &ctx_paste_sel,
             &ctx_clear,
             &PredefinedMenuItem::separator(),
             &ctx_new_tab,
@@ -2563,6 +2548,8 @@ fn setup_menus(
             let _ = menu_proxy.send_event(UserEvent::ContextAction(ContextAction::Copy));
         } else if ev.id == c_paste_id {
             let _ = menu_proxy.send_event(UserEvent::ContextAction(ContextAction::Paste));
+        } else if ev.id == c_paste_sel_id {
+            let _ = menu_proxy.send_event(UserEvent::ContextAction(ContextAction::PasteSelection));
         } else if ev.id == c_clear_id {
             let _ = menu_proxy.send_event(UserEvent::ContextAction(ContextAction::ClearScrollback));
         } else if ev.id == c_new_id {

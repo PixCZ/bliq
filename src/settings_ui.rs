@@ -273,7 +273,7 @@ impl SettingsWindow {
         let raw_input = self.egui_state.take_egui_input(&self.window);
 
         let egui_ctx = self.egui_ctx.clone();
-        let full_output = egui_ctx.run_ui(raw_input, |ui| {
+        let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.active_tab, SettingsTab::General, "General");
@@ -351,12 +351,14 @@ impl SettingsWindow {
             pixels_per_point: full_output.pixels_per_point,
         };
 
-        for (id, deltas) in &full_output.textures_delta.set {
-            for image_delta in deltas {
+        // Drain both sets: epaint debug-asserts that a dropped `TexturesDelta` is empty.
+        for (id, deltas) in full_output.textures_delta.set.drain() {
+            for image_delta in &deltas {
                 self.renderer
-                    .update_texture(gpu.device(), gpu.queue(), *id, image_delta);
+                    .update_texture(gpu.device(), gpu.queue(), id, image_delta);
             }
         }
+        let textures_to_free = std::mem::take(&mut full_output.textures_delta.free);
 
         let mut encoder = gpu
             .device()
@@ -372,58 +374,59 @@ impl SettingsWindow {
             &screen_descriptor,
         );
 
-        let (frame, suboptimal) = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => Some((frame, false)),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some((frame, true)),
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(gpu.device(), &self.surface_config);
                 self.window.request_redraw();
-                return actions;
+                None
             }
-            _ => return actions,
+            _ => None,
         };
+        if let Some((frame, suboptimal)) = frame {
+            let view = frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+            {
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("bliq-settings-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.1,
+                                g: 0.11,
+                                b: 0.14,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                let mut static_pass = pass.forget_lifetime();
+                self.renderer
+                    .render(&mut static_pass, &paint_jobs, &screen_descriptor);
+            }
 
-        {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bliq-settings-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.1,
-                            g: 0.11,
-                            b: 0.14,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            let mut static_pass = pass.forget_lifetime();
-            self.renderer
-                .render(&mut static_pass, &paint_jobs, &screen_descriptor);
+            drop(view);
+            gpu.queue().submit(
+                extra_cmds
+                    .into_iter()
+                    .chain(std::iter::once(encoder.finish())),
+            );
+            gpu.queue().present(frame);
+
+            if suboptimal {
+                self.surface.configure(gpu.device(), &self.surface_config);
+            }
         }
 
-        drop(view);
-        gpu.queue().submit(
-            extra_cmds
-                .into_iter()
-                .chain(std::iter::once(encoder.finish())),
-        );
-        gpu.queue().present(frame);
-
-        if suboptimal {
-            self.surface.configure(gpu.device(), &self.surface_config);
-        }
-
-        for id in &full_output.textures_delta.free {
+        for id in &textures_to_free {
             self.renderer.free_texture(id);
         }
 

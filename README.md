@@ -40,7 +40,7 @@ I chose Homebrew on purpose, and there is no DMG. A downloadable app has to be s
 - **Yakuake-style drop-down**: `F12` drops the terminal down over everything and hides it again; by default it also hides when it loses focus.
 - **Linux terminal shortcuts**: `Ctrl+Shift+T/W` for tabs, `Ctrl+Shift+C/V` to copy and paste, `Ctrl+Shift+K` to clear scrollback, `Shift+PageUp/PageDown` to scroll. Plain `Ctrl` keys (`Ctrl+D/R/L/W/Z`…, and `Ctrl+C` when nothing is selected) go straight to the shell.
 - **Swapped `Ctrl↔Cmd` keyboards**: the `linux_swapped` profile (bliq detects the swap and offers to switch) puts shortcuts back on the physical keys you know from Linux, including `Ctrl+←/→` word jumps and `Shift+←/→` tab switching.
-- **Selection is separate from the clipboard**: selecting text does not overwrite the clipboard. Middle-click pastes the last text selected in bliq, as with the X11 primary selection, or the clipboard if you copied something newer.
+- **Selection is separate from the clipboard**: selecting text does not overwrite the clipboard. Middle-click (or **Paste Selection** in the right-click menu, for trackpads) pastes the last text selected in bliq, as with the X11 primary selection, or the clipboard if you copied something newer.
 - **Mouse like xterm**: double-click selects a word, triple-click a line, `Option+drag` a block. In mouse-aware TUI apps (`mc`, `htop`, `nvim`, `tmux`), clicks go to the app; hold `Shift` to select or to open the right-click menu.
 - **xterm key sequences** for `Ctrl/Shift/Alt` + arrows, `Home/End`, `PageUp/PageDown` and `F1–F12`, so shell and editor bindings from Linux keep working. Native Czech keyboard input (`@ # [ ] { } | \`) is preserved.
 
@@ -78,7 +78,7 @@ Windows/Cmd key.
 | Focus left / right pane | `Ctrl+Shift+←/→`, mouse click       | `Ctrl+Shift+←/→`, mouse click           |
 | Copy                    | `Cmd+C`¹, `Ctrl+Shift+C`            | `Ctrl+Shift+C`, `Ctrl+C` with selection |
 | Paste                   | `Cmd+V`, `Ctrl+Shift+V`             | `Ctrl+V`, `Ctrl+Shift+V`                |
-| Paste last selection    | middle-click                        | middle-click                            |
+| Paste last selection    | middle-click, menu: Paste Selection | middle-click, menu: Paste Selection     |
 | Clear scrollback        | `Cmd+K`, `Ctrl+Shift+K`             | `Ctrl+Shift+K`                          |
 | Scroll by page          | `Shift+PageUp/PageDown`             | `Shift+PageUp/PageDown`                 |
 | Scroll by line          | mouse wheel                         | `Shift+↑/↓`, mouse wheel                |

@@ -88,7 +88,6 @@ pub struct TabSummary {
     pub title: String,
     pub right_title: Option<String>,
     pub is_active: bool,
-    pub cold_lines: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,10 +717,6 @@ impl TerminalTab {
         self.title.lock().clone()
     }
 
-    pub fn cold_lines(&self) -> usize {
-        self.shared.lock().cold.total_lines()
-    }
-
     pub fn exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
     }
@@ -856,10 +851,6 @@ impl TabSlot {
         if let Some(right) = &self.right {
             right.set_active_visible(visible);
         }
-    }
-
-    fn cold_lines(&self) -> usize {
-        self.left.cold_lines() + self.right.as_ref().map_or(0, TerminalTab::cold_lines)
     }
 
     /// Prunes exited panes inside this slot. Returns `(remove_slot, changed)`.
@@ -1140,7 +1131,6 @@ impl TabManager {
                 title: slot.left.title(),
                 right_title: slot.right.as_ref().map(TerminalTab::title),
                 is_active: idx == self.active,
-                cold_lines: slot.cold_lines(),
             })
             .collect()
     }
