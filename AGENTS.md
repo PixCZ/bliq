@@ -103,3 +103,5 @@ Follow Ponytail minimalism and `storytold/artcraft` discipline:
      That needs the `TAP_TOKEN` secret (fine-grained token, Contents read/write on
      `PixCZ/homebrew-tap` only). Re-run for an existing tag with
      `gh workflow run release.yml --repo PixCZ/bliq -f tag=vX.Y.Z`.
+  5. The SBOM and the bottle get GitHub build provenance attestations; verify a downloaded file
+     with `gh attestation verify <file> -R PixCZ/bliq`.

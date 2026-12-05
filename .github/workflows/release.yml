@@ -8,6 +8,9 @@
 # - `publish`: uploads the bottle to the release and pushes the formula (url, sha256, bottle block)
 #   to PixCZ/homebrew-tap. Holds the TAP_TOKEN secret and runs no cargo, so build scripts and proc
 #   macros of dependencies never run where the token is.
+# - Build provenance: the SBOM and the bottle get a GitHub-signed attestation (SLSA, via Sigstore)
+#   naming this workflow and commit. Check a downloaded file with
+#   `gh attestation verify bliq-0.1.0.arm64_sequoia.bottle.tar.gz -R PixCZ/bliq`.
 # Actions are pinned to commit SHAs.
 name: Release
 
@@ -33,6 +36,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write # create the release and upload the SBOM
+      id-token: write # OIDC token for the Sigstore signature of the build provenance
+      attestations: write # store the provenance attestation in the repo
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -81,6 +86,11 @@ jobs:
 
       - name: Attach SBOM
         run: gh release upload "$TAG" "bliq-${TAG#v}.sbom.json" --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Build provenance (SBOM)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: bliq-*.sbom.json
 
   bottle:
     # The oldest supported runner: Homebrew uses a bottle on the same or a newer macOS, so a
@@ -147,6 +157,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write # upload the bottle to the release
+      id-token: write # OIDC token for the Sigstore signature of the build provenance
+      attestations: write # store the provenance attestation in the repo
     env:
       GH_TOKEN: ${{ github.token }}
       TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
@@ -179,3 +191,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "bliq ${TAG#v} (bottle)"
           git push "https://x-access-token:${TAP_TOKEN}@github.com/PixCZ/homebrew-tap.git" HEAD:main
+
+      # After the tap push, so a signing hiccup cannot hold back a release that is otherwise done.
+      - name: Build provenance (bottle)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*.bottle.tar.gz
