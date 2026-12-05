@@ -115,7 +115,8 @@ jobs:
           url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
           sha=$(curl -fsSL "$url" | shasum -a 256 | cut -d' ' -f1)
           brew tap PixCZ/tap
-          if brew help trust >/dev/null 2>&1; then brew trust --formula pixcz/tap/bliq; fi
+          # Whole-tap trust on the runner: installing a local bottle file ignores formula-level trust.
+          if brew help trust >/dev/null 2>&1; then brew trust pixcz/tap; fi
           tap_formula="$(brew --repository PixCZ/tap)/Formula/bliq.rb"
           awk '/^class /{body=1} body' packaging/homebrew/bliq.rb |
             sed -e "s|^  url \".*\"|  url \"${url}\"|" -e "s|^  sha256 \".*\"|  sha256 \"${sha}\"|" > "$tap_formula"
@@ -184,7 +185,7 @@ jobs:
             exit 1
           fi
           brew tap PixCZ/tap
-          if brew help trust >/dev/null 2>&1; then brew trust --formula pixcz/tap/bliq; fi
+          if brew help trust >/dev/null 2>&1; then brew trust pixcz/tap; fi
           tap="$(brew --repository PixCZ/tap)"
           cp out/bliq.rb "$tap/Formula/bliq.rb"
           brew bottle --merge --write --no-commit out/*.bottle.json
