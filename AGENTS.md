@@ -97,8 +97,9 @@ Follow Ponytail minimalism and `storytold/artcraft` discipline:
      installation is via Homebrew only (`brew tap PixCZ/tap`, `brew trust --formula
      pixcz/tap/bliq`, `brew install PixCZ/tap/bliq`; no DMG); keep that when
      editing notes or creating a release by hand.
-  4. Compute the release tarball SHA-256:
-     `curl -fsSL https://github.com/PixCZ/bliq/archive/refs/tags/vX.Y.Z.tar.gz | shasum -a 256`
-  5. Update `url` and `sha256` in `Formula/bliq.rb` in `PixCZ/homebrew-tap` (keep
-     `packaging/homebrew/bliq.rb` in sync as the reference copy), verify with
-     `ruby -c Formula/bliq.rb`, and push to `PixCZ/homebrew-tap`.
+  4. The same workflow builds the Apple Silicon bottle on `macos-15` from `packaging/homebrew/bliq.rb`
+     (the formula's source of truth; edit it, never the tap directly), uploads it to the release,
+     and pushes the formula with `url`, `sha256` and the `bottle do` block to `PixCZ/homebrew-tap`.
+     That needs the `TAP_TOKEN` secret (fine-grained token, Contents read/write on
+     `PixCZ/homebrew-tap` only). Re-run for an existing tag with
+     `gh workflow run release.yml --repo PixCZ/bliq -f tag=vX.Y.Z`.

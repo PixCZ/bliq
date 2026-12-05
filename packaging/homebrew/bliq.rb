@@ -1,6 +1,6 @@
-# Reference copy of the Homebrew formula (live formula lives in PixCZ/homebrew-tap).
-# Update `sha256` from the tagged release tarball:
-#   curl -sL https://github.com/PixCZ/bliq/archive/refs/tags/v0.1.0.tar.gz | shasum -a 256
+# Source of the Homebrew formula in PixCZ/homebrew-tap. `.github/workflows/release.yml` drops this
+# comment, fills in `url` and `sha256` for the released tag, adds the `bottle do` block for the
+# Apple Silicon bottle, and pushes the result to the tap.
 class Bliq < Formula
   desc "Lightweight Metal-accelerated Quake-style drop-down terminal for macOS"
   homepage "https://github.com/PixCZ/bliq"

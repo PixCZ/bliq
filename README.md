@@ -12,7 +12,7 @@ brew install PixCZ/tap/bliq
 
 Homebrew 7 and newer loads formulae from third-party taps only after you trust them, hence the `brew trust` step; it trusts just the `bliq` formula, not the whole tap.
 
-Homebrew compiles bliq from source directly on your machine (automatically installing `rust` as a build dependency), so the resulting app stays Gatekeeper-clean without quarantine warnings.
+On Apple Silicon, Homebrew installs a prebuilt bottle (a few MB, no Rust toolchain needed). Intel Macs build from source, which pulls in Homebrew's `rust` as a build dependency. Either way Homebrew does not quarantine formulae, so macOS shows no "downloaded from the internet" warning.
 
 Optional post-install steps:
 
@@ -33,7 +33,7 @@ To build from source or develop locally, see [BUILDING.md](BUILDING.md).
 
 ### Why only Homebrew
 
-I chose Homebrew on purpose, and there is no DMG. A downloadable app has to be signed and notarized by Apple, otherwise macOS Gatekeeper blocks it, and that requires a paid Apple Developer Program membership. For a project this small I am not going to pay Apple for that. Homebrew builds bliq from source on your own Mac, so nothing needs Apple's signature, which makes it the only practical way to distribute the app.
+I chose Homebrew on purpose, and there is no DMG. A downloadable app has to be signed and notarized by Apple, otherwise macOS Gatekeeper blocks it, and that requires a paid Apple Developer Program membership. For a project this small I am not going to pay Apple for that. Homebrew installs formulae without the quarantine flag that triggers that check, whether it downloads a prebuilt bottle or builds bliq from source on your Mac, so nothing needs Apple's signature. That makes it the only practical way to distribute the app.
 
 ## Linux Habits That Keep Working
 

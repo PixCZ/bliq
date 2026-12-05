@@ -1,10 +1,14 @@
 # Release for a pushed tag (or a chosen existing tag via workflow_dispatch):
-# - creates the GitHub Release if it does not exist yet, with the Homebrew install instructions
-#   (Homebrew is the only distribution channel; there is no DMG),
-# - attaches a CycloneDX SBOM (`bliq-<version>.sbom.json`) of what the macOS build links. Cargo.lock
-#   (which GitHub's own alerts read) also lists crates of other platforms.
-# Nothing is compiled here: `cargo cyclonedx` reads `cargo metadata` only, so no build script runs in
-# the job that holds the write token. Actions are pinned to commit SHAs.
+# - `release`: creates the GitHub Release if it does not exist yet, with the Homebrew install
+#   instructions (Homebrew is the only distribution channel; there is no DMG), and attaches a
+#   CycloneDX SBOM (`bliq-<version>.sbom.json`) of what the macOS build links. Cargo.lock (which
+#   GitHub's own alerts read) also lists crates of other platforms.
+# - `bottle`: builds the Apple Silicon Homebrew bottle from the tag's tarball with the formula from
+#   `packaging/homebrew/bliq.rb`, reinstalls from that bottle and checks the app signature. No secrets.
+# - `publish`: uploads the bottle to the release and pushes the formula (url, sha256, bottle block)
+#   to PixCZ/homebrew-tap. Holds the TAP_TOKEN secret and runs no cargo, so build scripts and proc
+#   macros of dependencies never run where the token is.
+# Actions are pinned to commit SHAs.
 name: Release
 
 on:
@@ -14,11 +18,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to (re)attach the SBOM to, e.g. v0.1.0"
+        description: "Existing tag to (re)publish, e.g. v0.1.0"
         required: true
 
 permissions:
   contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   release:
@@ -27,7 +34,6 @@ jobs:
     permissions:
       contents: write # create the release and upload the SBOM
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,7 +50,8 @@ jobs:
       - name: Install cargo-cyclonedx
         run: cargo install cargo-cyclonedx --version 0.5.10 --locked
 
-      # One file per binary next to Cargo.toml (`bliq_bin.cdx.json`); renamed to the release name.
+      # Reads `cargo metadata` only, nothing is compiled. One file per binary next to Cargo.toml
+      # (`bliq_bin.cdx.json`), renamed to the release name.
       - name: SBOM
         run: |
           cargo cyclonedx --format json --describe binaries --target aarch64-apple-darwin
@@ -65,11 +72,110 @@ jobs:
           brew install PixCZ/tap/bliq
           ```
 
-          Upgrade with `brew upgrade bliq`. Homebrew is the only way bliq is distributed: it builds
-          the app from source on your Mac, so there is no DMG and no Gatekeeper warning.
+          Upgrade with `brew upgrade bliq`. Homebrew is the only way bliq is distributed: Apple
+          Silicon Macs get a prebuilt bottle, Intel Macs build from source. There is no DMG and no
+          Gatekeeper warning.
           EOF
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "bliq $TAG" --notes-file notes.md --generate-notes
 
       - name: Attach SBOM
         run: gh release upload "$TAG" "bliq-${TAG#v}.sbom.json" --repo "$GITHUB_REPOSITORY" --clobber
+
+  bottle:
+    # The oldest supported runner: Homebrew uses a bottle on the same or a newer macOS, so a
+    # Sequoia (macOS 15) bottle also serves Tahoe and later.
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      # The formula is the repo's reference copy without its leading comment, with the sha256 of
+      # the tag's tarball. It replaces the tap's formula only on this runner.
+      - name: Formula for the tag
+        run: |
+          url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
+          sha=$(curl -fsSL "$url" | shasum -a 256 | cut -d' ' -f1)
+          brew tap PixCZ/tap
+          if brew help trust >/dev/null 2>&1; then brew trust --formula pixcz/tap/bliq; fi
+          tap_formula="$(brew --repository PixCZ/tap)/Formula/bliq.rb"
+          awk '/^class /{body=1} body' packaging/homebrew/bliq.rb |
+            sed -e "s|^  url \".*\"|  url \"${url}\"|" -e "s|^  sha256 \".*\"|  sha256 \"${sha}\"|" > "$tap_formula"
+          mkdir -p out
+          cp "$tap_formula" out/bliq.rb
+          grep -E '^  (url|sha256) ' out/bliq.rb
+
+      - name: Build bottle
+        run: |
+          brew install --build-bottle pixcz/tap/bliq
+          cd out
+          brew bottle --json --root-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" pixcz/tap/bliq
+          ls -l
+
+      # What users get: install from the bottle file, then the formula test and the signature.
+      # Before the rename: installing a local bottle needs the `bliq--<ver>` file name.
+      - name: Verify bottle
+        run: |
+          brew uninstall --formula pixcz/tap/bliq
+          brew install ./out/*.bottle.tar.gz
+          brew test pixcz/tap/bliq
+          codesign --verify --deep --strict --verbose=2 "$(brew --prefix pixcz/tap/bliq)/bliq.app"
+
+      # `brew bottle` writes `bliq--<ver>.<tag>.bottle.tar.gz`; the release URL name has one dash.
+      - name: Name bottle for the release URL
+        working-directory: out
+        run: |
+          jq -r '.[].bottle.tags[] | "\(.local_filename) \(.filename)"' ./*.bottle.json |
+            while read -r local remote; do mv "$local" "$remote"; done
+          ls -l
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bottle
+          path: out/
+          retention-days: 1
+
+  publish:
+    needs: [release, bottle]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # upload the bottle to the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bottle
+          path: out
+
+      - name: Upload bottle to the release
+        run: gh release upload "$TAG" out/*.bottle.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+
+      # TAP_TOKEN: fine-grained token with Contents read/write on PixCZ/homebrew-tap only.
+      - name: Push formula to the tap
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::Secret TAP_TOKEN is missing; the bottle is on the release but the tap is unchanged."
+            exit 1
+          fi
+          brew tap PixCZ/tap
+          if brew help trust >/dev/null 2>&1; then brew trust --formula pixcz/tap/bliq; fi
+          tap="$(brew --repository PixCZ/tap)"
+          cp out/bliq.rb "$tap/Formula/bliq.rb"
+          brew bottle --merge --write --no-commit out/*.bottle.json
+          cd "$tap"
+          git diff --stat
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "bliq ${TAG#v} (bottle)"
+          git push "https://x-access-token:${TAP_TOKEN}@github.com/PixCZ/homebrew-tap.git" HEAD:main
