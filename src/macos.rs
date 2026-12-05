@@ -1,0 +1,1246 @@
+//! macOS Quake-style drop-down window controller built on AppKit via `objc2`.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::ffi::{CStr, c_void};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
+use objc2_app_kit::{
+    NSApp, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSEvent,
+    NSFloatingWindowLevel, NSFont, NSFontManager, NSFontPanel, NSFontTraitMask,
+    NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel,
+    NSRunningApplication, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWorkspace,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use tray_icon::menu::ContextMenu;
+
+const MIN_HEIGHT_RATIO: f32 = 0.15;
+const MAX_HEIGHT_RATIO: f32 = 1.0;
+const MIN_WINDOW_HEIGHT: f64 = 120.0;
+const FRAME_EPSILON: f64 = 0.5;
+const IPC_DEBOUNCE_WINDOW: Duration = Duration::from_millis(450);
+
+/// Origin of a Quake window toggle request used to deduplicate dual F12 triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleSource {
+    Hotkey,
+    Ipc,
+    Ui,
+}
+
+thread_local! {
+    static QUAKE_WINDOW: OnceCell<MacQuakeWindow> = const { OnceCell::new() };
+    static FONT_PANEL_TARGET: OnceCell<Retained<FontPanelTarget>> = const { OnceCell::new() };
+}
+
+type FontChangeCallback = Box<dyn Fn(String, f32)>;
+
+#[derive(Default)]
+struct FontPanelIvars {
+    on_change: RefCell<Option<FontChangeCallback>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = FontPanelIvars]
+    struct FontPanelTarget;
+
+    impl FontPanelTarget {
+        #[unsafe(method(changeFont:))]
+        fn change_font(&self, _sender: Option<&AnyObject>) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let fm = NSFontManager::sharedFontManager(mtm);
+            let Some(base) = fm
+                .selectedFont()
+                .or_else(|| NSFont::userFixedPitchFontOfSize(15.0))
+            else {
+                return;
+            };
+            let converted = fm.convertFont(&base);
+            fm.setSelectedFont_isMultiple(&converted, false);
+            let family = converted.fontName().to_string();
+            let size = (converted.pointSize() as f32).clamp(8.0, 36.0);
+            if let Ok(slot) = self.ivars().on_change.try_borrow()
+                && let Some(cb) = slot.as_ref()
+            {
+                cb(family, size);
+            }
+        }
+    }
+);
+
+#[repr(C)]
+struct DispatchQueueOpaque {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    #[link_name = "_dispatch_main_q"]
+    static DISPATCH_MAIN_Q: DispatchQueueOpaque;
+
+    fn dispatch_async_f(
+        queue: *const DispatchQueueOpaque,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
+extern "C" fn run_boxed_closure(ctx: *mut c_void) {
+    // SAFETY: `ctx` was created with `Box::into_raw` inside `dispatch_main` and is
+    // reclaimed exactly once here on the GCD main queue.
+    let task = unsafe { Box::from_raw(ctx.cast::<Box<dyn FnOnce() + Send>>()) };
+    task();
+}
+
+/// Dispatches `f` asynchronously onto the macOS AppKit main queue (`dispatch_get_main_queue`).
+pub fn dispatch_main<F>(f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    if MainThreadMarker::new().is_some() {
+        f();
+        return;
+    }
+    let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(f));
+    let ptr = Box::into_raw(boxed).cast::<c_void>();
+    // SAFETY: `_dispatch_main_q` is a valid static libSystem GCD queue and `ptr`
+    // transfers ownership of `boxed` to `run_boxed_closure`.
+    unsafe {
+        dispatch_async_f(&raw const DISPATCH_MAIN_Q, ptr, run_boxed_closure);
+    }
+}
+
+/// Initializes the main-thread `MacQuakeWindow` singleton from any `HasWindowHandle`.
+pub fn init_from_window(window: &impl HasWindowHandle, height_ratio: f32) -> bool {
+    let Some(win) = MacQuakeWindow::from_window(window, height_ratio) else {
+        return false;
+    };
+    QUAKE_WINDOW.with(|slot| slot.set(win).is_ok())
+}
+
+/// Shows a native macOS context menu anchored at the current cursor position over our `NSView`.
+pub fn show_context_menu(menu: &tray_icon::menu::Menu) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    QUAKE_WINDOW.with(|slot| {
+        if let Some(win) = slot.get() {
+            // SAFETY: `win.ns_view_ptr` points to the live AppKit `NSView` owned by the
+            // active `winit::Window`, and this executes on the AppKit main thread.
+            unsafe {
+                menu.show_context_menu_for_nsview(win.ns_view_ptr, None);
+            }
+        }
+    });
+}
+
+/// Reads plain UTF-8 text from the macOS general pasteboard.
+pub fn clipboard_get() -> Option<String> {
+    MainThreadMarker::new()?;
+    let pb = NSPasteboard::generalPasteboard();
+    // SAFETY: `NSPasteboardTypeString` is a valid static AppKit pasteboard type constant.
+    let s = pb.stringForType(unsafe { NSPasteboardTypeString })?;
+    Some(s.to_string())
+}
+
+/// Writes plain UTF-8 text to the macOS general pasteboard.
+pub fn clipboard_set(text: &str) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let ns = NSString::from_str(text);
+    // SAFETY: `NSPasteboardTypeString` is a valid static AppKit pasteboard type constant.
+    pb.setString_forType(&ns, unsafe { NSPasteboardTypeString });
+}
+
+/// Shows and focuses the Quake window on the main thread. Returns `true` if visible.
+pub fn show() -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    QUAKE_WINDOW.with(|slot| {
+        if let Some(win) = slot.get() {
+            win.show();
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Configures an auxiliary Settings window to float above the Quake terminal and normal macOS windows,
+/// centered on the screen where the cursor currently is.
+pub fn configure_settings_window(window_handle: &impl HasWindowHandle) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some((_, window)) = ns_view_and_window_from_handle(window_handle) else {
+        return;
+    };
+
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    window.setHidesOnDeactivate(false);
+    window.setLevel(NSFloatingWindowLevel + 1);
+
+    if let Some(screen) = screen_under_cursor(mtm) {
+        let visible = screen.visibleFrame();
+        let size = window.frame().size;
+        let x = visible.origin.x + ((visible.size.width - size.width) * 0.5).round();
+        let y = visible.origin.y + ((visible.size.height - size.height) * 0.5).round();
+        window.setFrame_display(NSRect::new(NSPoint::new(x, y), size), true);
+    }
+
+    window.makeKeyAndOrderFront(None);
+    NSApp(mtm).activate();
+}
+
+/// Sets whether an auxiliary window floats above normal windows (`NSFloatingWindowLevel + 1`)
+/// or drops to normal level (`NSNormalWindowLevel`) so macOS System Settings can sit in front.
+pub fn set_auxiliary_window_floating(window_handle: &impl HasWindowHandle, floating: bool) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let Some((_, window)) = ns_view_and_window_from_handle(window_handle) else {
+        return;
+    };
+    window.setLevel(if floating {
+        NSFloatingWindowLevel + 1
+    } else {
+        NSNormalWindowLevel
+    });
+}
+
+/// Brings an already-open auxiliary window to the front and activates the app.
+pub fn focus_auxiliary_window(window_handle: &impl HasWindowHandle) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some((_, window)) = ns_view_and_window_from_handle(window_handle) else {
+        return;
+    };
+    window.setLevel(NSFloatingWindowLevel + 1);
+    window.makeKeyAndOrderFront(None);
+    NSApp(mtm).activate();
+}
+
+/// Lists Apple's built-in SF Mono variants followed by all fixed-pitch fonts installed on macOS.
+pub fn available_monospace_fonts() -> Vec<String> {
+    let mut out = vec![
+        "SF Mono".to_owned(),
+        "SF Mono Light".to_owned(),
+        "SF Mono Medium".to_owned(),
+        "SF Mono Semibold".to_owned(),
+        "SF Mono Bold".to_owned(),
+    ];
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        out.push("Monaco".to_owned());
+        out.push("Menlo-Regular".to_owned());
+        return out;
+    };
+
+    let fm = NSFontManager::sharedFontManager(mtm);
+    if let Some(names) = fm.availableFontNamesWithTraits(NSFontTraitMask::FixedPitchFontMask) {
+        let mut rest: Vec<String> = names
+            .iter()
+            .map(|s| s.to_string())
+            .filter(|name| {
+                let lower = name.to_ascii_lowercase();
+                !name.starts_with('.') && !lower.contains("italic") && !lower.contains("oblique")
+            })
+            .collect();
+        rest.sort();
+        rest.dedup();
+        for name in rest {
+            if !out.iter().any(|existing| existing == &name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// Opens the native macOS Font Panel (`NSFontPanel`) pre-selected with `font_family` and `font_size`,
+/// invoking `on_change(font_name, point_size)` live whenever the user picks a font or size.
+pub fn open_font_panel(
+    font_family: &str,
+    font_size: f32,
+    on_change: impl Fn(String, f32) + 'static,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+
+    FONT_PANEL_TARGET.with(|slot| {
+        let target = slot.get_or_init(|| {
+            let this = FontPanelTarget::alloc(mtm).set_ivars(FontPanelIvars::default());
+            // SAFETY: `NSObject::init` is valid on a freshly allocated `FontPanelTarget` with initialized ivars.
+            unsafe { msg_send![super(this), init] }
+        });
+
+        if let Ok(mut cb_slot) = target.ivars().on_change.try_borrow_mut() {
+            *cb_slot = Some(Box::new(on_change));
+        }
+
+        let fm = NSFontManager::sharedFontManager(mtm);
+        let ns_name = NSString::from_str(crate::glyphs::resolve_coretext_font_name(font_family));
+        let pt = f64::from(font_size.clamp(8.0, 36.0));
+        if let Some(font) =
+            NSFont::fontWithName_size(&ns_name, pt).or_else(|| NSFont::userFixedPitchFontOfSize(pt))
+        {
+            fm.setSelectedFont_isMultiple(&font, false);
+        }
+
+        let any_target: &AnyObject = target.as_super().as_super();
+        // SAFETY: `target` is a thread-local `OnceCell`-retained `FontPanelTarget` on the main thread
+        // and responds to the Objective-C `changeFont:` selector defined above.
+        unsafe {
+            fm.setTarget(Some(any_target));
+            fm.setAction(sel!(changeFont:));
+            fm.orderFrontFontPanel(None);
+        }
+
+        let panel = NSFontPanel::sharedFontPanel(mtm);
+        panel.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        panel.setHidesOnDeactivate(false);
+        panel.setLevel(NSFloatingWindowLevel + 2);
+        panel.makeKeyAndOrderFront(None);
+        NSApp(mtm).activate();
+    });
+}
+
+/// Closes the shared macOS Font Panel if it has already been created.
+pub fn close_font_panel() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if NSFontPanel::sharedFontPanelExists(mtm) {
+        NSFontPanel::sharedFontPanel(mtm).orderOut(None);
+    }
+}
+
+/// Hides the Quake window and restores focus to the previous application.
+pub fn hide() {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    QUAKE_WINDOW.with(|slot| {
+        if let Some(win) = slot.get() {
+            win.hide();
+        }
+    });
+}
+
+/// Toggles the Quake window on the main thread and returns its new visibility state.
+pub fn toggle() -> bool {
+    toggle_from(ToggleSource::Ui)
+}
+
+/// Toggles the Quake window while deduplicating IPC requests arriving right after a hotkey toggle.
+pub fn toggle_from(source: ToggleSource) -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    QUAKE_WINDOW.with(|slot| {
+        slot.get().is_some_and(|win| {
+            match source {
+                ToggleSource::Hotkey => {
+                    win.last_hotkey_toggle_at.set(Some(Instant::now()));
+                    win.toggle();
+                }
+                ToggleSource::Ipc => {
+                    let recently_toggled = win
+                        .last_hotkey_toggle_at
+                        .get()
+                        .is_some_and(|t| t.elapsed() < IPC_DEBOUNCE_WINDOW);
+                    if !recently_toggled {
+                        win.toggle();
+                    }
+                }
+                ToggleSource::Ui => {
+                    win.toggle();
+                }
+            }
+            win.is_visible()
+        })
+    })
+}
+
+/// Updates the fractional screen height used when positioning the Quake window.
+pub fn set_height_ratio(height_ratio: f32) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    QUAKE_WINDOW.with(|slot| {
+        if let Some(win) = slot.get() {
+            win.set_height_ratio(height_ratio);
+        }
+    });
+}
+
+/// Returns `true` when the Quake window is visible on-screen.
+pub fn is_visible() -> bool {
+    if MainThreadMarker::new().is_none() {
+        return true;
+    }
+    QUAKE_WINDOW.with(|slot| slot.get().is_none_or(MacQuakeWindow::is_visible))
+}
+
+/// Returns `true` when the Quake window currently holds keyboard focus.
+pub fn is_key_window() -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    QUAKE_WINDOW.with(|slot| slot.get().is_some_and(MacQuakeWindow::is_key_window))
+}
+
+/// Returns elapsed time since the most recent `show()` (or initial presentation).
+pub fn elapsed_since_show() -> Option<Duration> {
+    MainThreadMarker::new()?;
+    QUAKE_WINDOW.with(|slot| {
+        slot.get()
+            .and_then(|win| win.last_show_at.get().map(|t| t.elapsed()))
+    })
+}
+
+/// Manages the native `NSWindow` for the Quake drop-down overlay on macOS.
+///
+/// Uses lock-free `Cell`s (and non-panicking `try_borrow_mut` strictly outside AppKit calls)
+/// so synchronous AppKit delegate/winit re-entrancy cannot trigger a `RefCell` panic.
+pub struct MacQuakeWindow {
+    mtm: MainThreadMarker,
+    window: Retained<NSWindow>,
+    ns_view_ptr: *mut c_void,
+    prev_app: RefCell<Option<Retained<NSRunningApplication>>>,
+    height_ratio: Cell<f32>,
+    visible: Cell<bool>,
+    last_show_at: Cell<Option<Instant>>,
+    last_hotkey_toggle_at: Cell<Option<Instant>>,
+}
+
+impl MacQuakeWindow {
+    /// Extracts and configures the AppKit `NSWindow` from a window handle.
+    pub fn from_window(window_handle: &impl HasWindowHandle, height_ratio: f32) -> Option<Self> {
+        let mtm = MainThreadMarker::new()?;
+        NSApp(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+        let (raw_view, window) = ns_view_and_window_from_handle(window_handle)?;
+
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::IgnoresCycle
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary,
+        );
+        window.setHidesOnDeactivate(false);
+        window.setCanHide(false);
+        window.setOpaque(false);
+        window.setLevel(NSFloatingWindowLevel);
+
+        let height_ratio = height_ratio.clamp(MIN_HEIGHT_RATIO, MAX_HEIGHT_RATIO);
+        position_on_cursor_screen(&window, mtm, height_ratio);
+
+        Some(Self {
+            mtm,
+            window,
+            ns_view_ptr: raw_view,
+            prev_app: RefCell::new(None),
+            height_ratio: Cell::new(height_ratio),
+            visible: Cell::new(true),
+            last_show_at: Cell::new(Some(Instant::now())),
+            last_hotkey_toggle_at: Cell::new(None),
+        })
+    }
+
+    /// Updates the fractional screen height (`0.15..=1.0`) used when positioning the window.
+    pub fn set_height_ratio(&self, height_ratio: f32) {
+        let clamped = height_ratio.clamp(MIN_HEIGHT_RATIO, MAX_HEIGHT_RATIO);
+        self.height_ratio.set(clamped);
+        if self.is_visible() {
+            position_on_cursor_screen(&self.window, self.mtm, clamped);
+        }
+    }
+
+    /// Positions the window on the cursor's screen, activates the app, and focuses the window.
+    pub fn show(&self) {
+        let app = NSApp(self.mtm);
+        if !app.isActive() {
+            let current_id = NSRunningApplication::currentApplication().bundleIdentifier();
+            let front = NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .filter(|front| current_id.is_none() || front.bundleIdentifier() != current_id);
+            if let Ok(mut slot) = self.prev_app.try_borrow_mut() {
+                *slot = front;
+            }
+        }
+
+        // Update state before AppKit calls so any synchronous delegate re-entrancy sees it.
+        self.visible.set(true);
+        self.last_show_at.set(Some(Instant::now()));
+
+        position_on_cursor_screen(&self.window, self.mtm, self.height_ratio.get());
+
+        // Temporarily raise level above full-screen apps/menu bars while grabbing key focus.
+        self.window.setLevel(NSPopUpMenuWindowLevel);
+        self.window.makeKeyAndOrderFront(None);
+        app.activate();
+        self.window.setLevel(NSFloatingWindowLevel);
+    }
+
+    /// Hides the window and restores focus to the previously active application.
+    pub fn hide(&self) {
+        self.visible.set(false);
+        let prev = self
+            .prev_app
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.take());
+
+        self.window.orderOut(None);
+        if let Some(prev) = prev
+            && !prev.isTerminated()
+        {
+            prev.activateWithOptions(NSApplicationActivationOptions::empty());
+        }
+    }
+
+    /// Toggles window visibility between hidden and shown.
+    pub fn toggle(&self) {
+        if self.is_visible() {
+            self.hide();
+        } else {
+            self.show();
+        }
+    }
+
+    /// Returns `true` when the Quake window is marked visible and on-screen.
+    pub fn is_visible(&self) -> bool {
+        self.visible.get() && self.window.isVisible()
+    }
+
+    /// Returns `true` when the Quake window currently holds keyboard focus.
+    pub fn is_key_window(&self) -> bool {
+        self.window.isKeyWindow()
+    }
+}
+
+fn ns_view_and_window_from_handle(
+    window_handle: &impl HasWindowHandle,
+) -> Option<(*mut c_void, Retained<NSWindow>)> {
+    let handle = window_handle.window_handle().ok()?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return None;
+    };
+    let raw_view = appkit.ns_view.as_ptr();
+    let ns_view_ptr = raw_view.cast::<NSView>();
+    if ns_view_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `raw_window_handle` guarantees `ns_view` points to a live `NSView`
+    // on the AppKit main thread.
+    let ns_view = unsafe { &*ns_view_ptr };
+    let window = ns_view.window()?;
+    Some((raw_view, window))
+}
+
+fn screen_under_cursor(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
+    let screens = NSScreen::screens(mtm);
+    let loc = NSEvent::mouseLocation();
+    screens
+        .iter()
+        .find(|s| {
+            let f = s.frame();
+            loc.x >= f.origin.x
+                && loc.x < f.origin.x + f.size.width
+                && loc.y >= f.origin.y
+                && loc.y < f.origin.y + f.size.height
+        })
+        .or_else(|| NSScreen::mainScreen(mtm))
+        .or_else(|| screens.iter().next())
+}
+
+fn position_on_cursor_screen(window: &NSWindow, mtm: MainThreadMarker, height_ratio: f32) {
+    let Some(screen) = screen_under_cursor(mtm) else {
+        return;
+    };
+
+    let visible = screen.visibleFrame();
+    let width = visible.size.width;
+    let height = (visible.size.height * f64::from(height_ratio))
+        .round()
+        .max(MIN_WINDOW_HEIGHT);
+    let x = visible.origin.x;
+    let y = visible.origin.y + visible.size.height - height;
+    let target = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+
+    let current = window.frame();
+    if frames_match(current, target) {
+        return;
+    }
+    window.setFrame_display(target, true);
+}
+
+fn frames_match(a: NSRect, b: NSRect) -> bool {
+    (a.origin.x - b.origin.x).abs() < FRAME_EPSILON
+        && (a.origin.y - b.origin.y).abs() < FRAME_EPSILON
+        && (a.size.width - b.size.width).abs() < FRAME_EPSILON
+        && (a.size.height - b.size.height).abs() < FRAME_EPSILON
+}
+
+/// Returns the current working directory of `pid` using macOS `proc_pidinfo`.
+pub fn process_cwd(pid: u32) -> Option<PathBuf> {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return None;
+    };
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let expected = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `info` points to a zeroed `proc_vnodepathinfo` of size `expected`;
+    // `proc_pidinfo` writes at most `expected` bytes and returns bytes written.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast::<c_void>(),
+            expected,
+        )
+    };
+    if written <= 0 || written < expected {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` succeeded and filled the entire `proc_vnodepathinfo` struct.
+    let info = unsafe { info.assume_init() };
+    let flat: &[u8] = {
+        let ptr = info.pvi_cdir.vip_path.as_ptr().cast::<u8>();
+        let len = std::mem::size_of_val(&info.pvi_cdir.vip_path);
+        // SAFETY: `vip_path` is a contiguous `[ [c_char; 32]; 32 ]` buffer of `len` bytes.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    let nul_pos = flat.iter().position(|&b| b == 0).unwrap_or(flat.len());
+    let path_bytes = flat.get(..nul_pos)?;
+    if path_bytes.is_empty() {
+        return None;
+    }
+    let s = std::str::from_utf8(path_bytes).ok()?;
+    Some(PathBuf::from(s))
+}
+
+/// Inspects the PTY foreground process group and returns its `argv` if it is `ssh` without control chars.
+pub fn foreground_ssh_command(pty_master_fd: i32, shell_pid: u32) -> Option<Vec<String>> {
+    if pty_master_fd < 0 {
+        return None;
+    }
+    // SAFETY: `pty_master_fd` is an open PTY master file descriptor owned by the live tab.
+    let fg_pgrp = unsafe { libc::tcgetpgrp(pty_master_fd) };
+    if fg_pgrp <= 0 || u32::try_from(fg_pgrp).ok() == Some(shell_pid) {
+        return None;
+    }
+
+    let argv = process_argv(fg_pgrp)?;
+    let bin = argv.first()?;
+    let name = Path::new(bin).file_name()?.to_str()?;
+    if name == "ssh"
+        && !argv
+            .iter()
+            .any(|arg| crate::session::has_control_chars(arg))
+    {
+        Some(argv)
+    } else {
+        None
+    }
+}
+
+fn process_argv(pid: libc::pid_t) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    // SAFETY: Standard macOS two-step `sysctl` size query with null output pointer.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || size < 8
+    {
+        return None;
+    }
+
+    let alloc_len = size.clamp(8, 65_536);
+    let mut buf = vec![0u8; alloc_len];
+    let mut actual = alloc_len;
+    // SAFETY: `buf` has capacity `alloc_len` and receives at most `actual` bytes from `sysctl`.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast::<c_void>(),
+            &raw mut actual,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    buf.truncate(actual);
+
+    let argc_bytes = buf.get(..4)?;
+    let argc = i32::from_ne_bytes([
+        *argc_bytes.first()?,
+        *argc_bytes.get(1)?,
+        *argc_bytes.get(2)?,
+        *argc_bytes.get(3)?,
+    ]);
+    if argc <= 0 || argc > 256 {
+        return None;
+    }
+
+    // Skip executable path (`exec_path\0`) and NUL padding bytes.
+    let mut pos = 4usize;
+    while let Some(&b) = buf.get(pos) {
+        pos = pos.saturating_add(1);
+        if b == 0 {
+            break;
+        }
+    }
+    while buf.get(pos) == Some(&0) {
+        pos = pos.saturating_add(1);
+    }
+
+    let mut argv = Vec::with_capacity(argc as usize);
+    for _ in 0..argc {
+        let tail = buf.get(pos..)?;
+        let cstr = CStr::from_bytes_until_nul(tail).ok()?;
+        let s = cstr.to_str().ok()?.to_owned();
+        pos = pos.saturating_add(cstr.to_bytes_with_nul().len());
+        argv.push(s);
+    }
+    Some(argv)
+}
+
+fn quick_action_workflow_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join("Library")
+            .join("Services")
+            .join("Toggle Bliq.workflow")
+    })
+}
+
+/// Returns `true` if the `Toggle Bliq` macOS Quick Action workflow is installed.
+pub fn quick_action_installed() -> bool {
+    quick_action_workflow_dir().is_some_and(|p| p.exists())
+}
+
+/// Reads the live keyboard shortcut assigned to `Toggle Bliq` in macOS Services (`pbs`), if any.
+pub fn quick_action_shortcut() -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "pbs", "NSServicesStatus"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_quick_action_shortcut(&text)
+}
+
+/// Parses `defaults read pbs NSServicesStatus` output for the `Toggle Bliq` shortcut.
+pub fn parse_quick_action_shortcut(pbs_output: &str) -> Option<String> {
+    let marker = pbs_output.find("Toggle Bliq")?;
+    let after_marker = pbs_output.get(marker..)?;
+    let brace_open = after_marker.find('{')?;
+    let body_start = after_marker.get(brace_open + 1..)?;
+    let brace_close = body_start.find('}')?;
+    let block = body_start.get(..brace_close)?;
+
+    let key_idx = block.find("key_equivalent")?;
+    let after_key = block.get(key_idx..)?;
+    let eq_idx = after_key.find('=')?;
+    let after_eq = after_key.get(eq_idx + 1..)?.trim_start();
+    let quoted = after_eq.strip_prefix('"')?;
+    let end_quote = quoted.find('"')?;
+    let raw = quoted.get(..end_quote)?;
+    decode_ns_key_equivalent(raw)
+}
+
+fn decode_ns_key_equivalent(raw: &str) -> Option<String> {
+    let mut rest = raw;
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut parts: Vec<&'static str> = Vec::with_capacity(5);
+    loop {
+        if let Some(next) = rest.strip_prefix('^') {
+            parts.push("Ctrl");
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix('~') {
+            parts.push("Option");
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix('$') {
+            parts.push("Shift");
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix('@') {
+            parts.push("Cmd");
+            rest = next;
+        } else {
+            break;
+        }
+    }
+
+    if rest.is_empty() {
+        return None;
+    }
+
+    let key_owned: String = if let Some(hex) = rest
+        .strip_prefix("\\U")
+        .or_else(|| rest.strip_prefix("\\u"))
+        && let Ok(code) = u32::from_str_radix(hex, 16)
+        && (0xF704..=0xF70F).contains(&code)
+    {
+        format!("F{}", code - 0xF704 + 1)
+    } else if let Some(ch) = rest.chars().next()
+        && rest.chars().count() == 1
+    {
+        let code = ch as u32;
+        if (0xF704..=0xF70F).contains(&code) {
+            format!("F{}", code - 0xF704 + 1)
+        } else if ch == ' ' {
+            "Space".to_owned()
+        } else if ch.is_ascii_graphic() {
+            ch.to_ascii_uppercase().to_string()
+        } else {
+            rest.to_owned()
+        }
+    } else {
+        rest.to_owned()
+    };
+
+    let mut out = String::new();
+    for part in parts {
+        out.push_str(part);
+        out.push('+');
+    }
+    out.push_str(&key_owned);
+    Some(out)
+}
+
+/// Generates `Info.plist` and `document.wflow` XML contents for a macOS Quick Action running `bliq toggle`.
+pub fn build_quick_action_files(exe_path: &Path) -> (String, String) {
+    let cmd = format!("{} toggle", posix_shell_quote(&exe_path.to_string_lossy()));
+    let escaped_cmd = xml_escape(&cmd);
+
+    let info_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Toggle Bliq</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>runWorkflowAsService</string>
+		</dict>
+	</array>
+</dict>
+</plist>
+"#
+    .to_owned();
+
+    let document_wflow = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AMApplicationBuild</key>
+	<string>523</string>
+	<key>AMApplicationVersion</key>
+	<string>2.10</string>
+	<key>AMDocumentVersion</key>
+	<string>2</string>
+	<key>actions</key>
+	<array>
+		<dict>
+			<key>action</key>
+			<dict>
+				<key>AMAccepts</key>
+				<dict>
+					<key>Container</key>
+					<string>List</string>
+					<key>Optional</key>
+					<true/>
+					<key>Types</key>
+					<array>
+						<string>com.apple.cocoa.string</string>
+					</array>
+				</dict>
+				<key>AMActionVersion</key>
+				<string>2.0.3</string>
+				<key>AMApplication</key>
+				<array>
+					<string>Automator</string>
+				</array>
+				<key>AMParameterProperties</key>
+				<dict>
+					<key>COMMAND_STRING</key>
+					<dict/>
+					<key>CheckedForUserDefaultShell</key>
+					<dict/>
+					<key>inputMethod</key>
+					<dict/>
+					<key>shell</key>
+					<dict/>
+					<key>source</key>
+					<dict/>
+				</dict>
+				<key>AMProvides</key>
+				<dict>
+					<key>Container</key>
+					<string>List</string>
+					<key>Types</key>
+					<array>
+						<string>com.apple.cocoa.string</string>
+					</array>
+				</dict>
+				<key>ActionBundlePath</key>
+				<string>/System/Library/Automator/Run Shell Script.action</string>
+				<key>ActionName</key>
+				<string>Run Shell Script</string>
+				<key>ActionParameters</key>
+				<dict>
+					<key>COMMAND_STRING</key>
+					<string>{escaped_cmd}</string>
+					<key>CheckedForUserDefaultShell</key>
+					<true/>
+					<key>inputMethod</key>
+					<integer>1</integer>
+					<key>shell</key>
+					<string>/bin/zsh</string>
+					<key>source</key>
+					<string></string>
+				</dict>
+				<key>BundleIdentifier</key>
+				<string>com.apple.RunShellScript</string>
+				<key>CFBundleVersion</key>
+				<string>2.0.3</string>
+				<key>CanShowSelectedItemsWhenRun</key>
+				<false/>
+				<key>CanShowWhenRun</key>
+				<false/>
+				<key>Category</key>
+				<array>
+					<string>AMCategoryUtilities</string>
+				</array>
+				<key>Class Name</key>
+				<string>RunShellScriptAction</string>
+				<key>InputUUID</key>
+				<string>8D8D8B2A-2C3E-4A9E-9A5E-1D2E3F4A5B6C</string>
+				<key>Keywords</key>
+				<array>
+					<string>Shell</string>
+					<string>Script</string>
+				</array>
+				<key>OutputUUID</key>
+				<string>1A2B3C4D-5E6F-4789-ABCD-0123456789EF</string>
+				<key>UUID</key>
+				<string>A1B2C3D4-E5F6-4789-8123-456789ABCDEF</string>
+				<key>UnlocalizedApplications</key>
+				<array>
+					<string>Automator</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<key>connectors</key>
+	<dict/>
+	<key>workflowMetaData</key>
+	<dict>
+		<key>workflowTypeIdentifier</key>
+		<string>com.apple.ServicesMenu.services-workflow</string>
+	</dict>
+</dict>
+</plist>
+"#
+    );
+
+    (info_plist, document_wflow)
+}
+
+/// Installs `~/Library/Services/Toggle Bliq.workflow` and refreshes the macOS Services cache.
+pub fn install_quick_action(exe_path: &Path) -> std::io::Result<PathBuf> {
+    let Some(workflow_dir) = quick_action_workflow_dir() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "HOME environment variable is not set",
+        ));
+    };
+    let contents_dir = workflow_dir.join("Contents");
+    std::fs::create_dir_all(&contents_dir)?;
+    let (info_plist, document_wflow) = build_quick_action_files(exe_path);
+    std::fs::write(contents_dir.join("Info.plist"), info_plist)?;
+    std::fs::write(contents_dir.join("document.wflow"), document_wflow)?;
+    std::thread::spawn(|| {
+        let _ = std::process::Command::new("/System/Library/CoreServices/pbs")
+            .arg("-update")
+            .status();
+    });
+    Ok(workflow_dir)
+}
+
+/// Opens macOS System Settings directly on Keyboard Shortcuts.
+pub fn open_keyboard_shortcuts_settings() {
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.Keyboard-Settings.extension")
+        .spawn();
+}
+
+/// Detects whether macOS has any keyboard configured with `Ctrl <-> Cmd` modifier swapping.
+pub fn has_ctrl_cmd_modifier_swap() -> bool {
+    let Ok(output) = std::process::Command::new("/usr/bin/defaults")
+        .args(["-currentHost", "read", "-g"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_ctrl_cmd_modifier_swap(&text)
+}
+
+/// Parses `defaults -currentHost read -g` output for a `Ctrl -> Cmd` HID modifier mapping.
+pub fn parse_ctrl_cmd_modifier_swap(defaults_output: &str) -> bool {
+    const MODIFIER_MAPPING_PREFIX: &str = "com.apple.keyboard.modifiermapping.";
+    const HID_LEFT_CTRL: u64 = 0x7_0000_00E0;
+    const HID_RIGHT_CTRL: u64 = 0x7_0000_00E4;
+    const HID_LEFT_CMD: u64 = 0x7_0000_00E3;
+    const HID_RIGHT_CMD: u64 = 0x7_0000_00E7;
+
+    let is_hid_ctrl = |code: u64| matches!(code, HID_LEFT_CTRL | HID_RIGHT_CTRL);
+    let is_hid_cmd = |code: u64| matches!(code, HID_LEFT_CMD | HID_RIGHT_CMD);
+
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = defaults_output
+        .get(search_from..)
+        .and_then(|rest| rest.find(MODIFIER_MAPPING_PREFIX))
+    {
+        let start = search_from + rel_idx + MODIFIER_MAPPING_PREFIX.len();
+        let Some(after_key) = defaults_output.get(start..) else {
+            break;
+        };
+        let Some(paren_open) = after_key.find('(') else {
+            search_from = start;
+            continue;
+        };
+        let Some(after_open) = after_key.get(paren_open + 1..) else {
+            break;
+        };
+        let Some(paren_close) = after_open.find(");") else {
+            search_from = start + paren_open + 1;
+            continue;
+        };
+        let Some(array_body) = after_open.get(..paren_close) else {
+            break;
+        };
+
+        let mut dict_from = 0usize;
+        while let Some(dict_rel_open) = array_body.get(dict_from..).and_then(|s| s.find('{')) {
+            let dict_start = dict_from + dict_rel_open + 1;
+            let Some(after_dict_open) = array_body.get(dict_start..) else {
+                break;
+            };
+            let Some(dict_close) = after_dict_open.find('}') else {
+                break;
+            };
+            if let Some(dict_body) = after_dict_open.get(..dict_close)
+                && let (Some(src), Some(dst)) = (
+                    parse_hid_mapping_value(dict_body, "HIDKeyboardModifierMappingSrc"),
+                    parse_hid_mapping_value(dict_body, "HIDKeyboardModifierMappingDst"),
+                )
+                && is_hid_ctrl(src)
+                && is_hid_cmd(dst)
+            {
+                return true;
+            }
+            dict_from = dict_start + dict_close + 1;
+        }
+
+        search_from = start + paren_open + 1 + paren_close + 2;
+    }
+
+    false
+}
+
+fn parse_hid_mapping_value(dict_body: &str, field: &str) -> Option<u64> {
+    let idx = dict_body.find(field)?;
+    let after_field = dict_body.get(idx + field.len()..)?;
+    let eq_idx = after_field.find('=')?;
+    let after_eq = after_field.get(eq_idx + 1..)?.trim_start();
+    let digits: String = after_eq
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().ok()
+}
+
+fn posix_shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_action_xml_escapes_path_properly() {
+        let path = Path::new("/Users/a & b/target/release/bliq");
+        let (info, wflow) = build_quick_action_files(path);
+        assert!(info.contains("Toggle Bliq"));
+        assert!(wflow.contains("'/Users/a &amp; b/target/release/bliq' toggle"));
+        assert!(wflow.contains("com.apple.ServicesMenu.services-workflow"));
+    }
+
+    #[test]
+    fn parse_quick_action_shortcut_detects_f12_and_modifiers() {
+        let f12_sample = r#"{
+    "(null) - Toggle Bliq - runWorkflowAsService" =     {
+        "key_equivalent" = "\Uf70f";
+    };
+}"#;
+        assert_eq!(
+            parse_quick_action_shortcut(f12_sample).as_deref(),
+            Some("F12")
+        );
+
+        let mod_sample = r#"
+    "Toggle Bliq" = {
+        "key_equivalent" = "@~k";
+    };
+"#;
+        assert_eq!(
+            parse_quick_action_shortcut(mod_sample).as_deref(),
+            Some("Cmd+Option+K")
+        );
+
+        let empty_sample = r#"
+    "Toggle Bliq" = {
+        "key_equivalent" = "";
+    };
+"#;
+        assert_eq!(parse_quick_action_shortcut(empty_sample), None);
+        assert_eq!(parse_quick_action_shortcut("unrelated"), None);
+    }
+
+    #[test]
+    fn parse_ctrl_cmd_modifier_swap_detects_swapped_mappings_only() {
+        let swapped_dst_first = r#"{
+    "com.apple.keyboard.modifiermapping.1133-50504-0" = (
+        {
+            HIDKeyboardModifierMappingDst = 30064771303;
+            HIDKeyboardModifierMappingSrc = 30064771300;
+        },
+        {
+            HIDKeyboardModifierMappingDst = 30064771296;
+            HIDKeyboardModifierMappingSrc = 30064771299;
+        }
+    );
+}"#;
+        assert!(parse_ctrl_cmd_modifier_swap(swapped_dst_first));
+
+        let swapped_src_first = r#"{
+    "com.apple.keyboard.modifiermapping.13364-3617-0" = (
+        {
+            HIDKeyboardModifierMappingSrc = 30064771296;
+            HIDKeyboardModifierMappingDst = 30064771299;
+        }
+    );
+}"#;
+        assert!(parse_ctrl_cmd_modifier_swap(swapped_src_first));
+
+        let identity_only = r#"{
+    "com.apple.keyboard.modifiermapping.7247-132-0" = (
+        {
+            HIDKeyboardModifierMappingDst = 30064771296;
+            HIDKeyboardModifierMappingSrc = 30064771296;
+        },
+        {
+            HIDKeyboardModifierMappingDst = 30064771299;
+            HIDKeyboardModifierMappingSrc = 30064771299;
+        }
+    );
+}"#;
+        assert!(!parse_ctrl_cmd_modifier_swap(identity_only));
+
+        let capslock_to_ctrl = r#"{
+    "com.apple.keyboard.modifiermapping.7247-132-0" = (
+        {
+            HIDKeyboardModifierMappingSrc = 30064771129;
+            HIDKeyboardModifierMappingDst = 30064771296;
+        }
+    );
+}"#;
+        assert!(!parse_ctrl_cmd_modifier_swap(capslock_to_ctrl));
+        assert!(!parse_ctrl_cmd_modifier_swap(""));
+        assert!(!parse_ctrl_cmd_modifier_swap(
+            r#"{ "AppleLanguages" = ( "en-US" ); }"#
+        ));
+    }
+}

@@ -1,0 +1,8 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+disallowed-methods = [
+    { path = "std::cell::RefCell::borrow", reason = "Use try_borrow or Cell/OnceCell to prevent re-entrant panics" },
+    { path = "std::cell::RefCell::borrow_mut", reason = "Use try_borrow_mut or Cell/OnceCell to prevent re-entrant panics" },
+]

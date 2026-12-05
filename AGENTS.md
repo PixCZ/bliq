@@ -1,0 +1,78 @@
+# AGENTS.md
+
+Guide for coding agents working in this repository (`bliq`).
+`CLAUDE.md` imports this file; detailed rules live in `.claude/rules/code-style.md` and
+`.claude/rules/testing.md`.
+
+## Project
+
+**Bliq** is a lightweight, Metal-accelerated Quake-style drop-down terminal for macOS in pure Rust
+(`winit` + `wgpu` Metal + native CoreText/CoreGraphics glyph atlas + `alacritty_terminal`).
+
+What users see lives in `README.md`; the original specification is `SPEC.md` (where code differs,
+the code wins); architectural history and rationale live in `DEVLOG.md`.
+
+Core invariants:
+
+- **No panics after bootstrap**: all runtime paths are crash-free; `clippy.toml` and `Cargo.toml`
+  deny `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, and `RefCell::borrow`/`borrow_mut`.
+- **Lean main terminal, lazy auxiliary UI**: the drop-down terminal renders in a single instanced
+  `wgpu` Metal draw call (0 % CPU/GPU when hidden). The `egui` Settings window opens lazily on
+  demand sharing `wgpu::Device`/`Queue` and is dropped on close.
+- **Zero network/telemetry**: the Bliq process itself uses only local PTY + Unix domain socket
+  IPC (`$TMPDIR/bliq-$USER.sock`) with no outbound network calls (user programs run inside
+  terminal tabs are unrestricted).
+- **macOS Secure Input safe**: supports built-in `global-hotkey` alongside system Quick Action
+  (`bliq toggle` IPC via GCD main queue) with 450 ms deduplication so both run without
+  double-toggling.
+
+## Structure
+
+| Path                          | Purpose                                                                     |
+| ----------------------------- | --------------------------------------------------------------------------- |
+| `src/main.rs`                 | CLI dispatch (`toggle`, `show`, `hide`, `new-tab`, `--hidden`, `--version`) |
+| `src/lib.rs`                  | Crate module exports                                                        |
+| `src/app.rs`                  | `winit` event loop, input handling, tab bar, and window/Settings lifecycle  |
+| `src/gpu.rs`                  | `wgpu 30` Metal pipeline, WGSL shader, and instanced quad renderer          |
+| `src/glyphs.rs`               | Native CoreText + CoreGraphics rasterizer and 2048×2048 RGBA8 glyph atlas   |
+| `src/macos.rs`                | AppKit `NSWindow`, Quake positioning, `NSFontPanel`, Quick Action, `proc`   |
+| `src/settings_ui.rs`          | Lazy `egui-winit` + `egui-wgpu` Settings window and System Hotkey wizard    |
+| `src/terminal.rs`             | `TerminalTab`, PTY I/O loop, `alacritty_terminal`, and `TabManager`         |
+| `src/scrollback.rs`           | LZ4 disk-backed `ColdScrollback` with unlinked `$TMPDIR` file and LRU cache |
+| `src/session.rs`              | Tab/CWD/SSH/scrollback persistence (`~/.config/bliq/session.toml`)          |
+| `src/keymap.rs`               | Linux-style xterm CSI keymap, paste formatting, and mouse event encoding    |
+| `src/config.rs`               | TOML config (`~/.config/bliq/config.toml`) and `/etc/shells` lookup         |
+| `src/ipc.rs`                  | Unix domain socket IPC server and client                                    |
+| `scripts/check.sh`            | Verification gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`) |
+| `scripts/bundle-app.sh`       | Builds signed `Bliq.app` bundle + `.icns` icon and optional `/Applications` |
+| `packaging/homebrew/bliq.rb`  | Source-build Homebrew formula (`Bliq.app`, `bin/bliq`, `brew services`)     |
+| `.claude/rules/code-style.md` | Style, lint policy, UI paint-path, and file-layout conventions              |
+| `.claude/rules/testing.md`    | Verification commands, test scope, and isolation rules                      |
+
+## Working Mode: Write Less Code
+
+Follow Ponytail minimalism and `storytold/artcraft` discipline:
+
+- Map every call site before editing; choose the smallest complete solution using stdlib and
+  existing dependencies first. Never add a crate without a clear gap stdlib cannot cover.
+- Fix bugs once at the root in shared code rather than duplicating logic or adding special cases.
+- Clean-room & honesty: never copy external licensed code incompatibly, never invent unverified
+  behavior or numbers, and never report an unrun check as passing.
+- `unsafe` belongs strictly in hardware/OS FFI boundaries (`src/macos.rs`, `src/glyphs.rs`,
+  `src/terminal.rs`), and every `unsafe` block must carry an accurate `// SAFETY:` comment.
+- Keep GUI render paths side-effect free: avoid spawning subprocesses or polling filesystem state
+  every frame inside `SettingsWindow::render` or `QuakeApp::render_frame`.
+
+## Dev Loop & Checks
+
+- Quick compile check: `cargo check`
+- Full verification gate: `./scripts/check.sh` (`cargo fmt -- --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test`)
+- Release binary: `cargo build --release` (`target/release/bliq`)
+- Pre-release dependency check: before every release, check for crate updates
+  (`cargo update --dry-run --verbose` and direct deps in `Cargo.toml` via `cargo info`), apply
+  compatible/supported updates, and verify with `./scripts/check.sh` and
+  `cargo build --release --locked`.
+- Never touch secrets or mutating user state (`~/Library/Services`, `~/.config/bliq`) in unit
+  tests; use temp directories.
+- Markdown tables: pad cells with spaces so columns align in plain text.
