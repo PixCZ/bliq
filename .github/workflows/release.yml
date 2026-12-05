@@ -13,6 +13,8 @@
 #   `gh attestation verify <bottle or SBOM file> -R PixCZ/bliq`.
 # Actions are pinned to commit SHAs.
 name: Release
+# A manual run is listed under `main` (where the workflow file comes from); the title names the tag it builds.
+run-name: Release ${{ inputs.tag || github.ref_name }}
 
 on:
   push:
