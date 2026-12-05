@@ -211,7 +211,7 @@ impl Default for Config {
             shell: None,
             term_env: "xterm-256color".to_owned(),
             cmd_c_sends_sigint_without_selection: true,
-            middle_click_paste: false,
+            middle_click_paste: true,
             hide_on_focus_loss: true,
             show_menu_bar_icon: false,
             restore_session: true,
@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(cfg.shell, None);
         assert_eq!(cfg.term_env, "xterm-256color");
         assert!(cfg.cmd_c_sends_sigint_without_selection);
-        assert!(!cfg.middle_click_paste);
+        assert!(cfg.middle_click_paste);
         assert!(cfg.hide_on_focus_loss);
         assert!(!cfg.show_menu_bar_icon);
         assert!(cfg.restore_session);
@@ -471,7 +471,7 @@ hide_on_focus_loss = false
             shell: Some("/bin/zsh".to_owned()),
             term_env: "xterm-256color".to_owned(),
             cmd_c_sends_sigint_without_selection: false,
-            middle_click_paste: true,
+            middle_click_paste: false,
             hide_on_focus_loss: false,
             show_menu_bar_icon: true,
             restore_session: false,

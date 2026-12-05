@@ -71,8 +71,17 @@ pub enum ContextAction {
     FontIncrease,
     FontDecrease,
     FontReset,
+    ToggleWindowMode,
     OpenSettings,
     Quit,
+}
+
+/// Right-click menu plus the items whose state follows the active tab.
+struct ContextMenu {
+    menu: Menu,
+    split: MenuItem,
+    close: MenuItem,
+    window_mode: MenuItem,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -80,7 +89,6 @@ enum UiAction {
     SelectTab(usize),
     CloseTab(usize),
     NewTab,
-    SplitTab,
     ToggleSettings,
     HideWindow,
 }
@@ -167,7 +175,7 @@ pub struct QuakeApp {
     registered_hotkey: Option<HotKey>,
     active_hotkey_id: Arc<AtomicU64>,
     tray_icon: Option<TrayIcon>,
-    context_menu: Option<Menu>,
+    context_menu: Option<ContextMenu>,
     modifiers: ModifiersState,
     cursor_px: [f32; 2],
     last_grid: (u16, u16, u16, u16),
@@ -178,6 +186,7 @@ pub struct QuakeApp {
     last_click_at: Option<Instant>,
     last_click_cell: Option<(usize, usize)>,
     click_streak: u8,
+    primary_selection: Option<(String, isize)>,
     mouse_pressed_button: Option<MouseButton>,
     mouse_pressed_pane: Option<PaneSide>,
     last_mouse_cell: Option<(usize, usize)>,
@@ -234,6 +243,7 @@ impl QuakeApp {
             last_click_at: None,
             last_click_cell: None,
             click_streak: 0,
+            primary_selection: None,
             mouse_pressed_button: None,
             mouse_pressed_pane: None,
             last_mouse_cell: None,
@@ -250,7 +260,7 @@ impl QuakeApp {
 
     fn init_window_and_services(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
-            .with_title("Bliq")
+            .with_title("bliq")
             .with_decorations(false)
             .with_transparent(true)
             .with_inner_size(LogicalSize::new(1200.0, 720.0));
@@ -593,6 +603,27 @@ impl QuakeApp {
         }
     }
 
+    fn record_primary_selection(&mut self, text: Option<String>) {
+        let Some(text) = text.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        let count = macos::clipboard_change_count();
+        #[cfg(not(target_os = "macos"))]
+        let count = 0;
+        self.primary_selection = Some((text, count));
+    }
+
+    fn paste_text(&mut self, text: &str) {
+        if let Some(tab) = self.tabs.active_tab_mut() {
+            let bracketed = tab.mode().contains(TermMode::BRACKETED_PASTE);
+            tab.scroll_to_bottom();
+            tab.clear_selection();
+            tab.send_bytes(keymap::format_paste(text, bracketed));
+            self.request_redraw();
+        }
+    }
+
     fn handle_paste_action(&mut self) {
         #[cfg(target_os = "macos")]
         let Some(text) = macos::clipboard_get() else {
@@ -601,12 +632,29 @@ impl QuakeApp {
         #[cfg(not(target_os = "macos"))]
         let text = String::new();
 
-        if let Some(tab) = self.tabs.active_tab_mut() {
-            let bracketed = tab.mode().contains(TermMode::BRACKETED_PASTE);
-            tab.scroll_to_bottom();
-            tab.clear_selection();
-            tab.send_bytes(keymap::format_paste(&text, bracketed));
-            self.request_redraw();
+        self.paste_text(&text);
+    }
+
+    fn handle_middle_click_paste(&mut self) {
+        #[cfg(target_os = "macos")]
+        let current_count = macos::clipboard_change_count();
+        #[cfg(not(target_os = "macos"))]
+        let current_count = 0;
+
+        let primary = resolve_middle_click_paste(self.primary_selection.as_ref(), current_count)
+            .map(str::to_owned);
+        let text = primary.or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                macos::clipboard_get()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
+        });
+        if let Some(text) = text {
+            self.paste_text(&text);
         }
     }
 
@@ -633,6 +681,16 @@ impl QuakeApp {
             ContextAction::FontIncrease => self.adjust_font_size(1.0),
             ContextAction::FontDecrease => self.adjust_font_size(-1.0),
             ContextAction::FontReset => self.reset_font_size(),
+            ContextAction::ToggleWindowMode => {
+                #[cfg(target_os = "macos")]
+                if macos::is_windowed() {
+                    macos::set_windowed(false);
+                    macos::show();
+                } else {
+                    macos::set_windowed(true);
+                }
+                self.request_redraw();
+            }
             ContextAction::OpenSettings => self.toggle_settings(event_loop),
             ContextAction::Quit => {
                 self.save_session_sync();
@@ -799,7 +857,6 @@ impl QuakeApp {
                 }
             }
             UiAction::NewTab => self.spawn_new_tab(),
-            UiAction::SplitTab => self.split_active_tab(),
             UiAction::ToggleSettings => self.toggle_settings(event_loop),
             UiAction::HideWindow => self.hide_window(),
         }
@@ -1060,20 +1117,6 @@ impl QuakeApp {
         let Some((layout, cell_w, cell_h, _)) = self.current_layout(is_split) else {
             return;
         };
-        let delta_px = match delta {
-            MouseScrollDelta::LineDelta(_, y) => y * cell_h * 3.0,
-            MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
-        };
-        if delta_px.abs() < 0.1 {
-            return;
-        }
-        self.scroll_accum += delta_px / cell_h.max(1.0);
-        let lines = self.scroll_accum.trunc() as i32;
-        if lines == 0 {
-            return;
-        }
-        self.scroll_accum -= lines as f32;
-
         let mods = to_keymap_mods(self.modifiers);
         let [px, py] = self.cursor_px;
         let in_terminal = py < layout.term_h;
@@ -1084,6 +1127,14 @@ impl QuakeApp {
         };
         let mode = tab.mode();
         let mouse_reporting = mode.intersects(TermMode::MOUSE_MODE) && !mods.shift;
+
+        self.scroll_accum += wheel_steps(delta, cell_h, mouse_reporting);
+        let lines = self.scroll_accum.trunc() as i32;
+        if lines == 0 {
+            return;
+        }
+        self.scroll_accum -= lines as f32;
+
         if mouse_reporting {
             if in_terminal {
                 let btn = if lines > 0 {
@@ -1203,6 +1254,25 @@ impl QuakeApp {
         }
     }
 
+    /// Shows the right-click menu with labels matching the current tab and window state.
+    fn open_context_menu(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(ctx) = &self.context_menu {
+            let is_split = self.tabs.is_active_split();
+            ctx.split.set_enabled(!is_split);
+            ctx.close
+                .set_text(if is_split { "Close Pane" } else { "Close Tab" });
+            ctx.window_mode.set_text(if macos::is_windowed() {
+                "Show as Drop-Down"
+            } else {
+                "Show as Window"
+            });
+            self.in_context_menu = true;
+            macos::show_context_menu(&ctx.menu);
+            self.in_context_menu = false;
+        }
+    }
+
     fn handle_mouse_input(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1229,6 +1299,10 @@ impl QuakeApp {
         };
         let in_terminal = py < layout.term_h;
         if !in_terminal && state == ElementState::Pressed {
+            // The tab bar never reports to the app, so right-click there always opens the menu.
+            if button == WinitMouseButton::Right {
+                self.open_context_menu();
+            }
             return;
         }
 
@@ -1264,7 +1338,13 @@ impl QuakeApp {
             return;
         };
         let mode = tab.mode();
-        let mouse_reporting = mode.intersects(TermMode::MOUSE_MODE) && !mods.shift;
+        let mouse_reporting = should_report_mouse_input(
+            mode.intersects(TermMode::MOUSE_MODE),
+            mods.shift,
+            state == ElementState::Pressed,
+            self.dragging_selection,
+            self.mouse_pressed_button.is_some(),
+        );
         let sgr = mode.contains(TermMode::SGR_MOUSE);
 
         if mouse_reporting {
@@ -1303,12 +1383,7 @@ impl QuakeApp {
         }
 
         if state == ElementState::Pressed && button == WinitMouseButton::Right && in_terminal {
-            #[cfg(target_os = "macos")]
-            if let Some(menu) = &self.context_menu {
-                self.in_context_menu = true;
-                macos::show_context_menu(menu);
-                self.in_context_menu = false;
-            }
+            self.open_context_menu();
             return;
         }
 
@@ -1317,7 +1392,7 @@ impl QuakeApp {
             && in_terminal
             && self.config.middle_click_paste
         {
-            self.handle_paste_action();
+            self.handle_middle_click_paste();
             return;
         }
 
@@ -1325,6 +1400,7 @@ impl QuakeApp {
             return;
         }
 
+        let mut selected_primary: Option<String> = None;
         match state {
             ElementState::Pressed if in_terminal => {
                 let now = Instant::now();
@@ -1346,12 +1422,14 @@ impl QuakeApp {
                         self.selection_pane = None;
                         self.selection_anchor = None;
                         tab.start_selection(col, row, side, SelectionType::Semantic);
+                        selected_primary = tab.selection_text();
                     }
                     3 => {
                         self.dragging_selection = false;
                         self.selection_pane = None;
                         self.selection_anchor = None;
                         tab.start_selection(col, row, side, SelectionType::Lines);
+                        selected_primary = tab.selection_text();
                     }
                     _ => {
                         let sel_type = if mods.alt {
@@ -1366,15 +1444,19 @@ impl QuakeApp {
                         tab.start_selection(col, row, side, sel_type);
                     }
                 }
+                self.record_primary_selection(selected_primary);
                 self.request_redraw();
             }
             ElementState::Released if self.dragging_selection => {
                 self.dragging_selection = false;
                 self.selection_pane = None;
-                if !self.selection_dragged {
+                if self.selection_dragged {
+                    selected_primary = tab.selection_text();
+                } else {
                     tab.clear_selection();
                 }
                 self.selection_anchor = None;
+                self.record_primary_selection(selected_primary);
                 self.request_redraw();
             }
             _ => {}
@@ -1616,38 +1698,6 @@ impl QuakeApp {
             action: UiAction::NewTab,
         });
 
-        // 'Split' toggle button
-        cursor_x += plus_w + btn_gap;
-        let split_label = "Split";
-        let split_w = (split_label.len() as f32) * cell_w + btn_pad_x * 2.0;
-        GpuState::push_rect(
-            &mut self.instances,
-            cursor_x,
-            btn_y,
-            split_w,
-            btn_h,
-            if is_split {
-                BTN_ACTIVE_BG
-            } else {
-                tab_inactive_bg
-            },
-        );
-        gpu.push_text(
-            &mut self.instances,
-            split_label,
-            [cursor_x + btn_pad_x, text_y],
-            is_split,
-            false,
-            fg_default,
-        );
-        self.hit_rects.push(HitRect {
-            x: cursor_x,
-            y: btn_y,
-            w: split_w,
-            h: btn_h,
-            action: UiAction::SplitTab,
-        });
-
         // Right-aligned controls: ▲ Hide, Settings, disk badge
         let mut right_x = surf_w as f32 - (8.0 * scale).round();
         let hide_w = cell_w + btn_pad_x * 1.5;
@@ -1829,6 +1879,9 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
         }
 
         match event {
+            // The close button exists only in window mode; it hides back to the drop-down.
+            #[cfg(target_os = "macos")]
+            WindowEvent::CloseRequested if macos::is_windowed() => self.hide_window(),
             WindowEvent::CloseRequested => {
                 self.save_session_sync();
                 event_loop.exit();
@@ -1865,6 +1918,7 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
             WindowEvent::Focused(false) => {
                 #[cfg(target_os = "macos")]
                 if self.config.hide_on_focus_loss
+                    && !macos::is_windowed()
                     && !self.in_context_menu
                     && self.settings_window.is_none()
                     && self.is_window_visible()
@@ -2203,6 +2257,39 @@ fn rgb_to_rgba(c: RgbColor, alpha: f32) -> [f32; 4] {
     ]
 }
 
+fn should_report_mouse_input(
+    mouse_mode: bool,
+    shift: bool,
+    is_pressed: bool,
+    dragging_selection: bool,
+    mouse_pressed: bool,
+) -> bool {
+    if is_pressed {
+        mouse_mode && !shift
+    } else {
+        !dragging_selection && (mouse_pressed || (mouse_mode && !shift))
+    }
+}
+
+/// Converts a wheel delta into scroll steps: one wheel event per notch for mouse-reporting apps
+/// (like iTerm2/xterm, so `mc` moves one line), three lines per notch for bliq's own scrollback.
+fn wheel_steps(delta: MouseScrollDelta, cell_h: f32, mouse_reporting: bool) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) if mouse_reporting => y,
+        MouseScrollDelta::LineDelta(_, y) => y * 3.0,
+        MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / cell_h.max(1.0),
+    }
+}
+
+fn resolve_middle_click_paste(
+    primary: Option<&(String, isize)>,
+    current_change_count: isize,
+) -> Option<&str> {
+    primary
+        .filter(|(_, saved_count)| *saved_count == current_change_count)
+        .map(|(text, _)| text.as_str())
+}
+
 fn truncate_title(title: &str, max_chars: usize) -> String {
     if title.chars().count() <= max_chars {
         return title.to_owned();
@@ -2352,8 +2439,8 @@ fn register_hotkey_from_config(
 fn create_tray_icon() -> Option<TrayIcon> {
     let tray_toggle = MenuItem::with_id(TRAY_TOGGLE_ID, "Toggle Terminal", true, None);
     let tray_new_tab = MenuItem::with_id(TRAY_NEW_TAB_ID, "New Tab", true, None);
-    let tray_settings = MenuItem::with_id(TRAY_SETTINGS_ID, "Settings...", true, None);
-    let tray_quit = MenuItem::with_id(TRAY_QUIT_ID, "Quit Bliq", true, None);
+    let tray_settings = MenuItem::with_id(TRAY_SETTINGS_ID, "Settings…", true, None);
+    let tray_quit = MenuItem::with_id(TRAY_QUIT_ID, "Quit bliq", true, None);
 
     let tray_menu = Menu::new();
     tray_menu
@@ -2369,7 +2456,7 @@ fn create_tray_icon() -> Option<TrayIcon> {
     TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_title(">_")
-        .with_tooltip("Bliq")
+        .with_tooltip("bliq")
         .build()
         .map_err(|err| log::warn!("Failed to create tray icon: {err}"))
         .ok()
@@ -2378,20 +2465,23 @@ fn create_tray_icon() -> Option<TrayIcon> {
 fn setup_menus(
     proxy: &EventLoopProxy<UserEvent>,
     show_tray: bool,
-) -> (Option<TrayIcon>, Option<Menu>) {
+) -> (Option<TrayIcon>, Option<ContextMenu>) {
     let tray_icon = show_tray.then(create_tray_icon).flatten();
 
     let ctx_copy = MenuItem::new("Copy", true, None);
     let ctx_paste = MenuItem::new("Paste", true, None);
     let ctx_clear = MenuItem::new("Clear Scrollback", true, None);
     let ctx_new_tab = MenuItem::new("New Tab", true, None);
-    let ctx_split = MenuItem::new("Split Side-by-Side", true, None);
-    let ctx_close_tab = MenuItem::new("Close Pane / Tab", true, None);
-    let ctx_font_inc = MenuItem::new("Font +", true, None);
-    let ctx_font_dec = MenuItem::new("Font -", true, None);
-    let ctx_font_rst = MenuItem::new("Reset Font", true, None);
-    let ctx_settings = MenuItem::new("Settings...", true, None);
-    let ctx_quit = MenuItem::new("Quit Bliq", true, None);
+    let ctx_split = MenuItem::new("Split Pane", true, None);
+    // Relabelled to "Close Pane" / "Close Tab" right before the menu opens.
+    let ctx_close_tab = MenuItem::new("Close Tab", true, None);
+    let ctx_font_inc = MenuItem::new("Increase Font Size", true, None);
+    let ctx_font_dec = MenuItem::new("Decrease Font Size", true, None);
+    let ctx_font_rst = MenuItem::new("Reset Font Size", true, None);
+    // Relabelled to "Show as Window" / "Show as Drop-Down" right before the menu opens.
+    let ctx_window_mode = MenuItem::new("Show as Window", true, None);
+    let ctx_settings = MenuItem::new("Settings…", true, None);
+    let ctx_quit = MenuItem::new("Quit bliq", true, None);
 
     let c_copy_id = ctx_copy.id().clone();
     let c_paste_id = ctx_paste.id().clone();
@@ -2402,6 +2492,7 @@ fn setup_menus(
     let c_finc_id = ctx_font_inc.id().clone();
     let c_fdec_id = ctx_font_dec.id().clone();
     let c_frst_id = ctx_font_rst.id().clone();
+    let c_window_id = ctx_window_mode.id().clone();
     let c_set_id = ctx_settings.id().clone();
     let c_quit_id = ctx_quit.id().clone();
 
@@ -2410,8 +2501,8 @@ fn setup_menus(
         .append_items(&[
             &ctx_copy,
             &ctx_paste,
-            &PredefinedMenuItem::separator(),
             &ctx_clear,
+            &PredefinedMenuItem::separator(),
             &ctx_new_tab,
             &ctx_split,
             &ctx_close_tab,
@@ -2420,13 +2511,19 @@ fn setup_menus(
             &ctx_font_dec,
             &ctx_font_rst,
             &PredefinedMenuItem::separator(),
+            &ctx_window_mode,
             &ctx_settings,
             &PredefinedMenuItem::separator(),
             &ctx_quit,
         ])
         .is_ok()
     {
-        Some(context_menu)
+        Some(ContextMenu {
+            menu: context_menu,
+            split: ctx_split.clone(),
+            close: ctx_close_tab.clone(),
+            window_mode: ctx_window_mode.clone(),
+        })
     } else {
         None
     };
@@ -2480,6 +2577,9 @@ fn setup_menus(
             let _ = menu_proxy.send_event(UserEvent::ContextAction(ContextAction::FontDecrease));
         } else if ev.id == c_frst_id {
             let _ = menu_proxy.send_event(UserEvent::ContextAction(ContextAction::FontReset));
+        } else if ev.id == c_window_id {
+            let _ =
+                menu_proxy.send_event(UserEvent::ContextAction(ContextAction::ToggleWindowMode));
         } else if ev.id == c_set_id {
             let _ = menu_proxy.send_event(UserEvent::ContextAction(ContextAction::OpenSettings));
         } else if ev.id == c_quit_id {
@@ -2572,5 +2672,35 @@ mod tests {
             right.y + 20.0,
         );
         assert_eq!((r_col, r_row), (1, 1));
+    }
+
+    #[test]
+    fn middle_click_paste_prefers_fresh_primary_selection() {
+        let primary = ("echo hello".to_owned(), 42);
+        assert_eq!(
+            resolve_middle_click_paste(Some(&primary), 42),
+            Some("echo hello")
+        );
+        assert_eq!(resolve_middle_click_paste(Some(&primary), 43), None);
+        assert_eq!(resolve_middle_click_paste(None, 42), None);
+    }
+
+    #[test]
+    fn wheel_notch_sends_one_event_to_mouse_apps_and_three_lines_to_scrollback() {
+        let notch = MouseScrollDelta::LineDelta(0.0, 1.0);
+        assert_eq!(wheel_steps(notch, 20.0, true), 1.0);
+        assert_eq!(wheel_steps(notch, 20.0, false), 3.0);
+        let pixels = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, 40.0));
+        assert_eq!(wheel_steps(pixels, 20.0, true), 2.0);
+    }
+
+    #[test]
+    fn mouse_reporting_keeps_active_drag_and_press_consistent() {
+        assert!(should_report_mouse_input(true, false, true, false, false));
+        assert!(!should_report_mouse_input(true, true, true, false, false));
+        // Releasing Shift before releasing mouse button during Shift+drag still completes selection.
+        assert!(!should_report_mouse_input(true, false, false, true, false));
+        // Pressing Shift mid-drag in a TUI still delivers the matching release event to the TUI.
+        assert!(should_report_mouse_input(true, true, false, false, true));
     }
 }

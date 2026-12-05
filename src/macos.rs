@@ -14,7 +14,8 @@ use objc2_app_kit::{
     NSApp, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSEvent,
     NSFloatingWindowLevel, NSFont, NSFontManager, NSFontPanel, NSFontTraitMask,
     NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel,
-    NSRunningApplication, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWorkspace,
+    NSRunningApplication, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -25,6 +26,8 @@ const MAX_HEIGHT_RATIO: f32 = 1.0;
 const MIN_WINDOW_HEIGHT: f64 = 120.0;
 const FRAME_EPSILON: f64 = 0.5;
 const IPC_DEBOUNCE_WINDOW: Duration = Duration::from_millis(450);
+/// Share of the screen's visible area used the first time window mode opens.
+const WINDOWED_SIZE_RATIO: f64 = 0.7;
 
 /// Origin of a Quake window toggle request used to deduplicate dual F12 triggers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +167,14 @@ pub fn clipboard_set(text: &str) {
     pb.setString_forType(&ns, unsafe { NSPasteboardTypeString });
 }
 
+/// Returns the current macOS general pasteboard change counter.
+pub fn clipboard_change_count() -> isize {
+    if MainThreadMarker::new().is_none() {
+        return 0;
+    }
+    NSPasteboard::generalPasteboard().changeCount()
+}
+
 /// Shows and focuses the Quake window on the main thread. Returns `true` if visible.
 pub fn show() -> bool {
     if MainThreadMarker::new().is_none() {
@@ -197,11 +208,10 @@ pub fn configure_settings_window(window_handle: &impl HasWindowHandle) {
     window.setLevel(NSFloatingWindowLevel + 1);
 
     if let Some(screen) = screen_under_cursor(mtm) {
-        let visible = screen.visibleFrame();
-        let size = window.frame().size;
-        let x = visible.origin.x + ((visible.size.width - size.width) * 0.5).round();
-        let y = visible.origin.y + ((visible.size.height - size.height) * 0.5).round();
-        window.setFrame_display(NSRect::new(NSPoint::new(x, y), size), true);
+        window.setFrame_display(
+            centered_rect(screen.visibleFrame(), window.frame().size),
+            true,
+        );
     }
 
     window.makeKeyAndOrderFront(None);
@@ -383,6 +393,26 @@ pub fn toggle_from(source: ToggleSource) -> bool {
     })
 }
 
+/// Switches between the drop-down overlay and an ordinary titled window (e.g. for screen sharing).
+pub fn set_windowed(windowed: bool) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    QUAKE_WINDOW.with(|slot| {
+        if let Some(win) = slot.get() {
+            win.set_windowed(windowed);
+        }
+    });
+}
+
+/// Returns `true` while the terminal is shown as an ordinary window instead of the drop-down.
+pub fn is_windowed() -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    QUAKE_WINDOW.with(|slot| slot.get().is_some_and(|win| win.windowed.get()))
+}
+
 /// Updates the fractional screen height used when positioning the Quake window.
 pub fn set_height_ratio(height_ratio: f32) {
     if MainThreadMarker::new().is_none() {
@@ -433,6 +463,11 @@ pub struct MacQuakeWindow {
     visible: Cell<bool>,
     last_show_at: Cell<Option<Instant>>,
     last_hotkey_toggle_at: Cell<Option<Instant>>,
+    /// Borderless style mask winit created, restored when leaving window mode.
+    quake_style: NSWindowStyleMask,
+    windowed: Cell<bool>,
+    /// Last window-mode frame, so reopening window mode keeps the user's size and position.
+    windowed_frame: Cell<Option<NSRect>>,
 }
 
 impl MacQuakeWindow {
@@ -443,12 +478,7 @@ impl MacQuakeWindow {
 
         let (raw_view, window) = ns_view_and_window_from_handle(window_handle)?;
 
-        window.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::IgnoresCycle
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::Stationary,
-        );
+        window.setCollectionBehavior(quake_collection_behavior());
         window.setHidesOnDeactivate(false);
         window.setCanHide(false);
         window.setOpaque(false);
@@ -459,6 +489,9 @@ impl MacQuakeWindow {
 
         Some(Self {
             mtm,
+            quake_style: window.styleMask(),
+            windowed: Cell::new(false),
+            windowed_frame: Cell::new(None),
             window,
             ns_view_ptr: raw_view,
             prev_app: RefCell::new(None),
@@ -473,7 +506,7 @@ impl MacQuakeWindow {
     pub fn set_height_ratio(&self, height_ratio: f32) {
         let clamped = height_ratio.clamp(MIN_HEIGHT_RATIO, MAX_HEIGHT_RATIO);
         self.height_ratio.set(clamped);
-        if self.is_visible() {
+        if self.is_visible() && !self.windowed.get() {
             position_on_cursor_screen(&self.window, self.mtm, clamped);
         }
     }
@@ -495,6 +528,12 @@ impl MacQuakeWindow {
         self.visible.set(true);
         self.last_show_at.set(Some(Instant::now()));
 
+        if self.windowed.get() {
+            self.window.makeKeyAndOrderFront(None);
+            app.activate();
+            return;
+        }
+
         position_on_cursor_screen(&self.window, self.mtm, self.height_ratio.get());
 
         // Temporarily raise level above full-screen apps/menu bars while grabbing key focus.
@@ -514,6 +553,9 @@ impl MacQuakeWindow {
             .and_then(|mut slot| slot.take());
 
         self.window.orderOut(None);
+        // Hiding always ends window mode (after `orderOut`, so the restyle is never on screen),
+        // so the next show is the drop-down again.
+        self.set_windowed(false);
         if let Some(prev) = prev
             && !prev.isTerminated()
         {
@@ -521,9 +563,67 @@ impl MacQuakeWindow {
         }
     }
 
-    /// Toggles window visibility between hidden and shown.
+    /// Switches between the drop-down overlay and an ordinary titled, resizable window.
+    pub fn set_windowed(&self, windowed: bool) {
+        if windowed == self.windowed.get() {
+            return;
+        }
+        // Update state before AppKit calls so any synchronous delegate re-entrancy sees it.
+        self.windowed.set(windowed);
+        let app = NSApp(self.mtm);
+        if windowed {
+            self.window.setStyleMask(
+                NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::Resizable,
+            );
+            // `FullScreenNone`: the green button zooms instead of entering a fullscreen Space,
+            // which the borderless restyle on the way back could not leave cleanly.
+            self.window
+                .setCollectionBehavior(NSWindowCollectionBehavior::FullScreenNone);
+            self.window.setLevel(NSNormalWindowLevel);
+            // Regular policy adds bliq to the Dock and Cmd+Tab, so users and screen-sharing
+            // pickers (Teams, Zoom) can find the window like any other app's.
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            // The app in front at the last drop-down show is stale once the user works in a window.
+            if let Ok(mut slot) = self.prev_app.try_borrow_mut() {
+                *slot = None;
+            }
+            // shortcut: the saved frame is not checked against current displays, so it opens
+            // off-screen if its display was unplugged; clamp to `NSScreen` frames if that bites.
+            let frame = self.windowed_frame.get().or_else(|| {
+                let area = screen_under_cursor(self.mtm)?.visibleFrame();
+                let size = NSSize::new(
+                    (area.size.width * WINDOWED_SIZE_RATIO).round(),
+                    (area.size.height * WINDOWED_SIZE_RATIO).round(),
+                );
+                Some(centered_rect(area, size))
+            });
+            if let Some(frame) = frame {
+                self.window.setFrame_display(frame, true);
+            }
+            self.window.makeKeyAndOrderFront(None);
+            app.activate();
+        } else {
+            self.windowed_frame.set(Some(self.window.frame()));
+            self.window.setStyleMask(self.quake_style);
+            self.window
+                .setCollectionBehavior(quake_collection_behavior());
+            self.window.setLevel(NSFloatingWindowLevel);
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        }
+        // Changing the style mask drops the first responder; without this, keys go nowhere
+        // until the window is clicked (winit does the same in its own `set_style_mask`).
+        self.window
+            .makeFirstResponder(self.window.contentView().as_deref().map(|v| &**v));
+    }
+
+    /// Toggles window visibility between hidden and shown; in window mode, returns to the drop-down.
     pub fn toggle(&self) {
-        if self.is_visible() {
+        if self.windowed.get() {
+            self.set_windowed(false);
+            self.show();
+        } else if self.is_visible() {
             self.hide();
         } else {
             self.show();
@@ -558,6 +658,19 @@ fn ns_view_and_window_from_handle(
     let ns_view = unsafe { &*ns_view_ptr };
     let window = ns_view.window()?;
     Some((raw_view, window))
+}
+
+fn quake_collection_behavior() -> NSWindowCollectionBehavior {
+    NSWindowCollectionBehavior::CanJoinAllSpaces
+        | NSWindowCollectionBehavior::IgnoresCycle
+        | NSWindowCollectionBehavior::FullScreenAuxiliary
+        | NSWindowCollectionBehavior::Stationary
+}
+
+fn centered_rect(area: NSRect, size: NSSize) -> NSRect {
+    let x = area.origin.x + ((area.size.width - size.width) * 0.5).round();
+    let y = area.origin.y + ((area.size.height - size.height) * 0.5).round();
+    NSRect::new(NSPoint::new(x, y), size)
 }
 
 fn screen_under_cursor(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
@@ -744,16 +857,16 @@ fn quick_action_workflow_dir() -> Option<PathBuf> {
         PathBuf::from(h)
             .join("Library")
             .join("Services")
-            .join("Toggle Bliq.workflow")
+            .join("Toggle bliq.workflow")
     })
 }
 
-/// Returns `true` if the `Toggle Bliq` macOS Quick Action workflow is installed.
+/// Returns `true` if the `Toggle bliq` macOS Quick Action workflow is installed.
 pub fn quick_action_installed() -> bool {
     quick_action_workflow_dir().is_some_and(|p| p.exists())
 }
 
-/// Reads the live keyboard shortcut assigned to `Toggle Bliq` in macOS Services (`pbs`), if any.
+/// Reads the live keyboard shortcut assigned to `Toggle bliq` in macOS Services (`pbs`), if any.
 pub fn quick_action_shortcut() -> Option<String> {
     let output = std::process::Command::new("/usr/bin/defaults")
         .args(["read", "pbs", "NSServicesStatus"])
@@ -766,9 +879,9 @@ pub fn quick_action_shortcut() -> Option<String> {
     parse_quick_action_shortcut(&text)
 }
 
-/// Parses `defaults read pbs NSServicesStatus` output for the `Toggle Bliq` shortcut.
+/// Parses `defaults read pbs NSServicesStatus` output for the `Toggle bliq` shortcut.
 pub fn parse_quick_action_shortcut(pbs_output: &str) -> Option<String> {
-    let marker = pbs_output.find("Toggle Bliq")?;
+    let marker = pbs_output.find("Toggle bliq")?;
     let after_marker = pbs_output.get(marker..)?;
     let brace_open = after_marker.find('{')?;
     let body_start = after_marker.get(brace_open + 1..)?;
@@ -862,7 +975,7 @@ pub fn build_quick_action_files(exe_path: &Path) -> (String, String) {
 			<key>NSMenuItem</key>
 			<dict>
 				<key>default</key>
-				<string>Toggle Bliq</string>
+				<string>Toggle bliq</string>
 			</dict>
 			<key>NSMessage</key>
 			<string>runWorkflowAsService</string>
@@ -992,7 +1105,7 @@ pub fn build_quick_action_files(exe_path: &Path) -> (String, String) {
     (info_plist, document_wflow)
 }
 
-/// Installs `~/Library/Services/Toggle Bliq.workflow` and refreshes the macOS Services cache.
+/// Installs `~/Library/Services/Toggle bliq.workflow` and refreshes the macOS Services cache.
 pub fn install_quick_action(exe_path: &Path) -> std::io::Result<PathBuf> {
     let Some(workflow_dir) = quick_action_workflow_dir() else {
         return Err(std::io::Error::new(
@@ -1153,7 +1266,7 @@ mod tests {
     fn quick_action_xml_escapes_path_properly() {
         let path = Path::new("/Users/a & b/target/release/bliq");
         let (info, wflow) = build_quick_action_files(path);
-        assert!(info.contains("Toggle Bliq"));
+        assert!(info.contains("Toggle bliq"));
         assert!(wflow.contains("'/Users/a &amp; b/target/release/bliq' toggle"));
         assert!(wflow.contains("com.apple.ServicesMenu.services-workflow"));
     }
@@ -1161,7 +1274,7 @@ mod tests {
     #[test]
     fn parse_quick_action_shortcut_detects_f12_and_modifiers() {
         let f12_sample = r#"{
-    "(null) - Toggle Bliq - runWorkflowAsService" =     {
+    "(null) - Toggle bliq - runWorkflowAsService" =     {
         "key_equivalent" = "\Uf70f";
     };
 }"#;
@@ -1171,7 +1284,7 @@ mod tests {
         );
 
         let mod_sample = r#"
-    "Toggle Bliq" = {
+    "Toggle bliq" = {
         "key_equivalent" = "@~k";
     };
 "#;
@@ -1181,7 +1294,7 @@ mod tests {
         );
 
         let empty_sample = r#"
-    "Toggle Bliq" = {
+    "Toggle bliq" = {
         "key_equivalent" = "";
     };
 "#;

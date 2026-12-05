@@ -16,23 +16,23 @@ class Bliq < Formula
     system "cargo", "build", "--release", "--locked"
     system "scripts/bundle-app.sh",
            "--binary", "target/release/bliq",
-           "--out", prefix/"Bliq.app",
+           "--out", prefix/"bliq.app",
            "--version", version.to_s
-    bin.install_symlink prefix/"Bliq.app/Contents/MacOS/bliq"
+    bin.install_symlink prefix/"bliq.app/Contents/MacOS/bliq"
   end
 
   service do
-    run [opt_prefix/"Bliq.app/Contents/MacOS/bliq", "--hidden"]
+    run [opt_prefix/"bliq.app/Contents/MacOS/bliq", "--hidden"]
     keep_alive successful_exit: false
     process_type :interactive
   end
 
   def caveats
     <<~EOS
-      To add Bliq to /Applications and Spotlight (preserved across `brew upgrade`):
-        osascript -e 'tell application "Finder" to make alias file to POSIX file "#{opt_prefix}/Bliq.app" at POSIX file "/Applications"'
+      To add bliq to /Applications and Spotlight (preserved across `brew upgrade`):
+        osascript -e 'tell application "Finder" to make alias file to POSIX file "#{opt_prefix}/bliq.app" at POSIX file "/Applications"'
 
-      To start Bliq hidden in the background automatically at login:
+      To start bliq hidden in the background automatically at login:
         brew services start bliq
 
       For password-field / Secure Input support, open Settings (Cmd+,) -> Hotkey
@@ -42,7 +42,7 @@ class Bliq < Formula
 
   test do
     assert_match "bliq #{version}", shell_output("#{bin}/bliq --version")
-    assert_predicate prefix/"Bliq.app/Contents/Info.plist", :exist?
-    assert_predicate prefix/"Bliq.app/Contents/Resources/AppIcon.icns", :exist?
+    assert_predicate prefix/"bliq.app/Contents/Info.plist", :exist?
+    assert_predicate prefix/"bliq.app/Contents/Resources/AppIcon.icns", :exist?
   end
 end

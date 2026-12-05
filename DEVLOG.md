@@ -1,6 +1,6 @@
-# Bliq Developer Log (DEVLOG)
+# bliq Developer Log (DEVLOG)
 
-The project was initially prototyped under the working name QuakeTerm and renamed to **Bliq**.
+The project was initially prototyped under the working name QuakeTerm and renamed to **bliq**.
 
 ## Architecture Evolution
 
@@ -34,7 +34,7 @@ The project was initially prototyped under the working name QuakeTerm and rename
   (`Cmd+,`) in a dedicated lazy `winit` window using `egui-winit` + `egui-wgpu` sharing `GpuState`'s
   `Device`/`Queue` (`src/settings_ui.rs`). Closing Settings drops the window and its GPU surface.
 - **Z-order & Positioning**: Elevated Settings (`NSFloatingWindowLevel + 1`, centered on cursor
-  screen) above the Bliq window (`NSFloatingWindowLevel`) and prevented focus-loss auto-hide while
+  screen) above the bliq window (`NSFloatingWindowLevel`) and prevented focus-loss auto-hide while
   Settings is open.
 - **Secure Input Bypass**: Added the **System Hotkey** tab guiding built-in macOS Quick Action setup
   with live step completion (`defaults read pbs NSServicesStatus`) and 450 ms deduplication between
@@ -85,15 +85,15 @@ The project was initially prototyped under the working name QuakeTerm and rename
   **Hotkey** while Quick Action setup is incomplete; hid the floating terminal and lowered Settings
   to `NSNormalWindowLevel` when launching System Settings so Keyboard Shortcuts pops cleanly in
   front.
-- **PTY Environment Isolation** (`src/terminal.rs`): Explicitly set `TERM_PROGRAM=Bliq`,
+- **PTY Environment Isolation** (`src/terminal.rs`): Explicitly set `TERM_PROGRAM=bliq`,
   `TERM_PROGRAM_VERSION`, and cleared inherited `TERM_SESSION_ID` in child PTYs so launching from
   `Terminal.app` no longer triggers `/etc/zshrc_Apple_Terminal` session-restore errors.
 
-### 7. Naming (`Bliq`) & Homebrew Distribution Strategy
-- **Naming (`QuakeTerm` → `Bliq`)**: Dropped *Quake* (trademark & GitHub collisions), *Yaku*
+### 7. Naming (`bliq`) & Homebrew Distribution Strategy
+- **Naming (`QuakeTerm` → `bliq`)**: Dropped *Quake* (trademark & GitHub collisions), *Yaku*
   (conflicts with `yakulang.com` CLI translator and `Yaak`), and *Blik* (Polish BLIK payment
   system). Chose **`bliq`** (lowercase crate, binary, CLI, config/socket paths, and GitHub repos
-  `bliq` + `homebrew-tap`; **`Bliq`** in macOS UI and `Toggle Bliq.workflow`) — a 4-letter,
+  `bliq` + `homebrew-tap`; **`bliq`** in macOS UI and `Toggle bliq.workflow`) — a 4-letter,
   single-syllable blend of Czech *blik* and `q` (Quake/Yakuake tribute), verified collision-free
   on `formulae.brew.sh`, `crates.io`, and macOS terminals. Kept internal drop-down pattern names
   (`QuakeApp`, `MacQuakeWindow`) untouched.
@@ -110,20 +110,20 @@ The project was initially prototyped under the working name QuakeTerm and rename
 
 ### 8. macOS App Bundle, Source-Build Homebrew Distribution & Tray-Free Mode
 - **App Bundle & Icon** (`assets/AppIcon.png`, `assets/AppIcon.icns`, `scripts/bundle-app.sh`):
-  Added a 1024×1024 macOS squircle icon and a single reusable bundler script producing `Bliq.app`
+  Added a 1024×1024 macOS squircle icon and a single reusable bundler script producing `bliq.app`
   with `LSUIElement = true` (no Dock bounce), `NSHighResolutionCapable`, and ad-hoc `codesign`,
   supporting local `/Applications` installs (`--install`) as well as Homebrew prefix builds.
 - **Source-Build Homebrew Formula** (`packaging/homebrew/bliq.rb`): Chose user-side compilation
   via Homebrew Formula (`depends_on "rust" => :build`) rather than signed/notarized binary Cask
-  distribution; builds `prefix/"Bliq.app"` using `scripts/bundle-app.sh`, symlinks `bin/bliq`
+  distribution; builds `prefix/"bliq.app"` using `scripts/bundle-app.sh`, symlinks `bin/bliq`
   (which `stable_exe_path` already preserves across `brew upgrade` for Quick Action), provides
   `brew services start bliq` (`process_type :interactive`, `--hidden`) for automatic login startup,
-  and recommends a Finder alias to `#{opt_prefix}/Bliq.app` in `/Applications` for Spotlight
+  and recommends a Finder alias to `#{opt_prefix}/bliq.app` in `/Applications` for Spotlight
   indexing that survives upgrades.
 - **Opt-In Menu Bar Icon & Single-Instance Daemon** (`src/config.rs`, `src/app.rs`,
   `src/settings_ui.rs`, `src/ipc.rs`, `src/main.rs`): Changed the menu bar tray icon to opt-in
   (`show_menu_bar_icon = false` default, live-toggleable in Settings) to avoid crowding the macOS
-  menu bar; added single-instance socket detection on startup so opening `Bliq.app` from
+  menu bar; added single-instance socket detection on startup so opening `bliq.app` from
   Spotlight/Applications reveals the running daemon instead of spawning a duplicate; added
-  `Quit Bliq` to the right-click context menu and `bliq quit` IPC command so the daemon can be
+  `Quit bliq` to the right-click context menu and `bliq quit` IPC command so the daemon can be
   cleanly exited without a tray icon.

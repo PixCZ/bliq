@@ -5,13 +5,13 @@ usage() {
     cat <<'EOF'
 Usage: scripts/bundle-app.sh [OPTIONS]
 
-Build a macOS Bliq.app bundle from the release binary and app icon.
+Build a macOS bliq.app bundle from the release binary and app icon.
 
 Options:
   --binary <path>   Path to compiled bliq binary (default: builds target/release/bliq)
-  --out <path>      Output .app bundle path (default: target/release/Bliq.app)
+  --out <path>      Output .app bundle path (default: target/release/bliq.app)
   --version <ver>   Bundle version string (default: version from Cargo.toml)
-  --install         Install the built bundle to /Applications/Bliq.app
+  --install         Install the built bundle to /Applications/bliq.app
   --no-sign         Skip ad-hoc codesign
   -h, --help        Show this help message
 EOF
@@ -78,7 +78,7 @@ if [[ ! -x "$BINARY_PATH" ]]; then
 fi
 
 if [[ -z "$OUT_APP" ]]; then
-    OUT_APP="$ROOT_DIR/target/release/Bliq.app"
+    OUT_APP="$ROOT_DIR/target/release/bliq.app"
 fi
 
 CONTENTS_DIR="$OUT_APP/Contents"
@@ -122,9 +122,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Bliq</string>
+    <string>bliq</string>
     <key>CFBundleDisplayName</key>
-    <string>Bliq</string>
+    <string>bliq</string>
     <key>CFBundleIdentifier</key>
     <string>dev.bliq.terminal</string>
     <key>CFBundleVersion</key>
@@ -156,7 +156,7 @@ fi
 echo "Built $OUT_APP (version $BUNDLE_VERSION)"
 
 if [[ "$INSTALL_APP" -eq 1 ]]; then
-    DEST_APP="/Applications/Bliq.app"
+    DEST_APP="/Applications/bliq.app"
     rm -rf "$DEST_APP"
     cp -R "$OUT_APP" "$DEST_APP"
     echo "Installed $DEST_APP"

@@ -74,7 +74,7 @@ impl SettingsWindow {
         detected_ctrl_cmd_swap: bool,
     ) -> Result<Self, String> {
         let attrs = Window::default_attributes()
-            .with_title("Bliq Settings")
+            .with_title("bliq Settings")
             .with_inner_size(LogicalSize::new(560.0, 560.0))
             .with_resizable(true);
 
@@ -583,7 +583,7 @@ impl SettingsWindow {
                 });
                 ui.checkbox(
                     &mut config.middle_click_paste,
-                    "Middle-click pastes clipboard",
+                    "Middle-click pastes selection / clipboard",
                 );
                 ui.checkbox(
                     &mut config.restore_session,
@@ -602,7 +602,7 @@ impl SettingsWindow {
                         "Shortcuts: Cmd+T/W (or Ctrl+Shift+T/W), Ctrl/Cmd+Shift+E (split), Ctrl+Shift+Left/Right (panes), Cmd+Shift+Left/Right, Option+Arrows (words)."
                     }
                     KeymapProfile::LinuxSwapped => {
-                        "Physical Ctrl: Ctrl+D/C/W/R/L to shell, Ctrl+Shift+T/W/E/C/V/K, Ctrl+Shift+Left/Right (panes), Shift+Left/Right (tabs), Ctrl+Arrows (words)."
+                        "Physical Ctrl: Ctrl+C (copy/SIGINT), Ctrl+V (paste), Ctrl+D/W/R/L to shell, Ctrl+Shift+T/W/E/C/V/K, Shift+Left/Right (tabs), Ctrl+Arrows (words)."
                     }
                 };
                 ui.label(egui::RichText::new(hint).small().weak());
@@ -637,7 +637,7 @@ impl SettingsWindow {
                             ui.colored_label(
                                 egui::Color32::from_rgb(136, 192, 208),
                                 egui::RichText::new(
-                                    "Welcome to Bliq! Choose your toggle hotkey below (default: F12), then click Save or Close.",
+                                    "Welcome to bliq! Choose your toggle hotkey below (default: F12), then click Save or Close.",
                                 )
                                 .strong(),
                             );
@@ -718,7 +718,7 @@ impl SettingsWindow {
                     if step1_done {
                         ui.colored_label(
                             green,
-                            "Installed in ~/Library/Services/Toggle Bliq.workflow",
+                            "Installed in ~/Library/Services/Toggle bliq.workflow",
                         );
                     } else {
                         ui.colored_label(amber, "Not installed yet");
@@ -770,7 +770,7 @@ impl SettingsWindow {
                     ui.add_space(6.0);
                     ui.label("1. Click Open Keyboard Shortcuts above.");
                     ui.label("2. In the left sidebar, click Services (Služby).");
-                    ui.label("3. Expand General (Obecné) and make sure Toggle Bliq is checked.");
+                    ui.label("3. Expand General (Obecné) and make sure Toggle bliq is checked.");
                     ui.label(format!(
                         "4. On the right side of that row, double-click \"none\" (\"žádná\"), press {target_key}, and click Done (Hotovo)."
                     ));

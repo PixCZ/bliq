@@ -360,6 +360,14 @@ impl EventListener for TabEventProxy {
                     let _ = self.poller.notify();
                 }
             }
+            TermEvent::ClipboardStore(_, text) => {
+                #[cfg(target_os = "macos")]
+                crate::macos::dispatch_main(move || {
+                    crate::macos::clipboard_set(&text);
+                });
+                #[cfg(not(target_os = "macos"))]
+                let _ = text;
+            }
             TermEvent::ChildExit(_) | TermEvent::Exit => {
                 self.exited.store(true, Ordering::Release);
                 self.notify_ui();
@@ -1414,7 +1422,7 @@ fn build_clean_shell_env(
         ("SHELL", shell_program),
         ("TERM", term_env),
         ("COLORTERM", "truecolor"),
-        ("TERM_PROGRAM", "Bliq"),
+        ("TERM_PROGRAM", "bliq"),
         ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
         ("TERM_SESSION_ID", ""),
     ];
@@ -2010,7 +2018,7 @@ mod tests {
         );
         assert_eq!(
             cleaned.get("TERM_PROGRAM").map(String::as_str),
-            Some("Bliq")
+            Some("bliq")
         );
         assert!(!cleaned.contains_key("AWS_SECRET_ACCESS_KEY"));
         assert!(!cleaned.contains_key("GITHUB_TOKEN"));

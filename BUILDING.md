@@ -1,4 +1,4 @@
-# Building Bliq from Source
+# Building bliq from Source
 
 ## Prerequisites
 
@@ -19,13 +19,13 @@ To start hidden in the background:
 ./target/release/bliq --hidden
 ```
 
-## Build a Local `Bliq.app` Bundle
+## Build a Local `bliq.app` Bundle
 
-To package `Bliq.app` with its icon and optionally install it to `/Applications`:
+To package `bliq.app` with its icon and optionally install it to `/Applications`:
 
 ```sh
-./scripts/bundle-app.sh            # outputs target/release/Bliq.app
-./scripts/bundle-app.sh --install  # also copies to /Applications/Bliq.app
+./scripts/bundle-app.sh            # outputs target/release/bliq.app
+./scripts/bundle-app.sh --install  # also copies to /Applications/bliq.app
 ```
 
 ## Development Checks

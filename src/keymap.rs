@@ -187,7 +187,7 @@ pub fn translate_key(
                 alt: mods.alt,
                 shift: mods.shift,
             };
-            if let Some(action) = translate_linux_shortcut(key, linux_mods, mode) {
+            if let Some(action) = translate_linux_shortcut(key, linux_mods, mode, has_selection) {
                 return action;
             }
             if linux_mods.cmd {
@@ -306,7 +306,12 @@ fn translate_macos_shortcut(
     None
 }
 
-fn translate_linux_shortcut(key: Key, mods: Modifiers, mode: TermKeyMode) -> Option<KeyAction> {
+fn translate_linux_shortcut(
+    key: Key,
+    mods: Modifiers,
+    mode: TermKeyMode,
+    has_selection: bool,
+) -> Option<KeyAction> {
     if mods.ctrl && !mods.cmd && !mods.alt {
         if mods.shift {
             return match key {
@@ -325,6 +330,8 @@ fn translate_linux_shortcut(key: Key, mods: Modifiers, mode: TermKeyMode) -> Opt
             };
         }
         match key {
+            Key::Char('c' | 'C') if has_selection => return Some(KeyAction::Copy),
+            Key::Char('v' | 'V') => return Some(KeyAction::Paste),
             Key::Char('=' | '+') => return Some(KeyAction::FontSizeIncrease),
             Key::Char('-') => return Some(KeyAction::FontSizeDecrease),
             Key::Char('0') => return Some(KeyAction::FontSizeReset),
@@ -969,7 +976,8 @@ mod tests {
 
         // Physical Ctrl arrives as `mods.cmd`; standard control bytes pass through to PTY.
         assert_eq!(tr_linux(Key::Char('d'), CMD, normal, false), bytes(b"\x04"));
-        assert_eq!(tr_linux(Key::Char('c'), CMD, normal, true), bytes(b"\x03"));
+        assert_eq!(tr_linux(Key::Char('c'), CMD, normal, false), bytes(b"\x03"));
+        assert_eq!(tr_linux(Key::Char('c'), CMD, normal, true), KeyAction::Copy);
         assert_eq!(tr_linux(Key::Char('z'), CMD, normal, false), bytes(b"\x1a"));
         assert_eq!(tr_linux(Key::Char('r'), CMD, normal, false), bytes(b"\x12"));
         assert_eq!(tr_linux(Key::Char('w'), CMD, normal, false), bytes(b"\x17"));
@@ -977,7 +985,14 @@ mod tests {
         assert_eq!(tr_linux(Key::Char('q'), CMD, normal, false), bytes(b"\x11"));
         assert_eq!(tr_linux(Key::Char('h'), CMD, normal, false), bytes(b"\x08"));
         assert_eq!(tr_linux(Key::Char('t'), CMD, normal, false), bytes(b"\x14"));
-        assert_eq!(tr_linux(Key::Char('v'), CMD, normal, false), bytes(b"\x16"));
+        assert_eq!(
+            tr_linux(Key::Char('v'), CMD, normal, false),
+            KeyAction::Paste
+        );
+        assert_eq!(
+            tr_linux(Key::Char('v'), CMD, alt_screen, false),
+            KeyAction::Paste
+        );
         assert_eq!(
             tr_linux(
                 Key::Char('a'),

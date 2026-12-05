@@ -1,21 +1,6 @@
-# Bliq
+# bliq
 
-A lightweight, Metal-accelerated Quake / Yakuake drop-down terminal for macOS written in Rust (`winit` + `wgpu` Metal + native CoreText glyph atlas, `alacritty_terminal`, `objc2-app-kit`).
-
-## Why Bliq
-
-Bliq was born out of the need of a Linux user who had to switch to macOS for work. It is deliberately a small app with minimal options and settings, built to be insanely fast — a tribute to and philosophical copy of **Yakuake**, which I happily used for years on Arch Linux. I also try to mirror Linux keybindings as closely as possible, so your muscle memory from Linux carries right over.
-
-The name **Bliq** (pronounced like the Czech word ***blik***) comes from Czech for a *blink* or a quick *flash* — capturing how a drop-down terminal should feel: appearing and disappearing in the blink of an eye, with a subtle `q` nod to Quake and Yakuake.
-
-## Features
-- **Instant GPU rendering (1 draw call)**: custom instanced WGSL shader on `wgpu` Metal + native macOS CoreText/CoreGraphics glyph atlas — supports `Monaco`, system symbols (`⏺`, `●`, `❯`), and full-color `Apple Color Emoji` with zero CPU text-layout overhead.
-- **Quake-style drop-down (`objc2-app-kit`)**: borderless full-width overlay on whichever display currently holds the cursor, works even over full-screen apps (`FullScreenAuxiliary | CanJoinAllSpaces`), stays out of the Dock (`Accessory`), and restores focus to the previous app when hidden.
-- **macOS Secure Input workaround ("Safe Mode")**: the built-in live-configurable global hotkey (default `F12`) can run alongside a system-level trigger via the `bliq toggle` IPC command (`$TMPDIR/bliq-$USER.sock`, < 1 ms via the GCD main queue) with automatic double-trigger deduplication (450 ms window). In **Settings → Hotkey**, you can install a native macOS Quick Action in one click and verify each setup step live.
-- **Lazy standalone Settings window (`Cmd+,`)**: the main terminal runs in pure `winit` + `wgpu` Metal with zero GUI overhead; opening Settings lazily spawns a separate GPU window using `egui` (`General` + `Hotkey`) and drops it from memory as soon as it is closed.
-- **Session restore (`~/.config/bliq/session.toml`)**: persists open tabs (including 50/50 side-by-side splits via `Ctrl+Shift+E` / `Cmd+Shift+E`, switching panes with `Ctrl+Shift+Arrows` or mouse click), current working directories (`proc_pidinfo`), scrollback history, and active `ssh` sessions for automatic reconnection after restart.
-- **Low RAM footprint**: keeps only the active screen and the last `2000` lines per tab in memory; older scrollback is compressed in 256-line chunks with **LZ4** into an immediately unlinked temporary file in `$TMPDIR` with a 4-chunk LRU cache. When hidden, the window generates zero GPU load.
-- **Linux-friendly keyboard & mouse**: two selectable keyboard profiles (`keymap_profile = "macos"` by default, or `"linux_swapped"` for users with `Ctrl↔Cmd` swapped on an external/KVM keyboard, with one-time auto-detection on first launch): xterm CSI sequences (`Ctrl/Shift/Ctrl+Shift + Arrows/Home/End/F1..F12`), `Option+Arrows/BS/Del` or physical `Ctrl+Arrows/BS/Del` word navigation in `linux_swapped`, `Ctrl+D/C/W/R/L/Q` passed straight to the shell, Yakuake shortcuts (`Ctrl+Shift+T/W/C/V/K`, `Shift+Left/Right`, `Shift+Up/Down`, `Shift+PageUp/PageDown`), font zoom (`Cmd/Ctrl + =/-/0`), settings (`Cmd/Ctrl + ,`), full TUI mouse support (`mc`, `htop`, `nvim`, `tmux`, hold `Shift` to select), native right-click context menu, and full preservation of native Czech keyboard input (`@ # [ ] { } | \`).
+A lightweight, Metal-accelerated Quake / Yakuake drop-down terminal for macOS that tries to behave like a Linux terminal: shortcuts, clipboard and mouse work the way they do on Linux. Written in Rust (`winit` + `wgpu` Metal + native CoreText glyph atlas, `alacritty_terminal`, `objc2-app-kit`).
 
 ## Installation (Homebrew)
 
@@ -23,13 +8,13 @@ The name **Bliq** (pronounced like the Czech word ***blik***) comes from Czech f
 brew install PixCZ/tap/bliq
 ```
 
-Homebrew compiles Bliq from source directly on your machine (automatically installing `rust` as a build dependency), so the resulting app stays Gatekeeper-clean without quarantine warnings.
+Homebrew compiles bliq from source directly on your machine (automatically installing `rust` as a build dependency), so the resulting app stays Gatekeeper-clean without quarantine warnings.
 
 Optional post-install steps:
 
-- Add `Bliq.app` to `/Applications` and Spotlight (Finder alias preserved across `brew upgrade`):
+- Add `bliq.app` to `/Applications` and Spotlight (Finder alias preserved across `brew upgrade`):
   ```sh
-  osascript -e 'tell application "Finder" to make alias file to POSIX file "'"$(brew --prefix bliq)"'/Bliq.app" at POSIX file "/Applications"'
+  osascript -e 'tell application "Finder" to make alias file to POSIX file "'"$(brew --prefix bliq)"'/bliq.app" at POSIX file "/Applications"'
   ```
 - Start hidden in the background automatically at login:
   ```sh
@@ -42,50 +27,64 @@ Optional post-install steps:
 
 To build from source or develop locally, see [BUILDING.md](BUILDING.md).
 
-## CLI & IPC Control
+## Linux Habits That Keep Working
 
-```sh
-bliq toggle
-bliq new-tab
-bliq show
-bliq hide
-bliq quit
-bliq --hidden
-bliq --version
-```
+- **Yakuake-style drop-down**: `F12` drops the terminal down over everything and hides it again; by default it also hides when it loses focus.
+- **Linux terminal shortcuts**: `Ctrl+Shift+T/W` for tabs, `Ctrl+Shift+C/V` to copy and paste, `Ctrl+Shift+K` to clear scrollback, `Shift+PageUp/PageDown` to scroll. Plain `Ctrl` keys (`Ctrl+D/R/L/W/Z`…, and `Ctrl+C` when nothing is selected) go straight to the shell.
+- **Swapped `Ctrl↔Cmd` keyboards**: the `linux_swapped` profile (bliq detects the swap and offers to switch) puts shortcuts back on the physical keys you know from Linux, including `Ctrl+←/→` word jumps and `Shift+←/→` tab switching.
+- **Selection is separate from the clipboard**: selecting text does not overwrite the clipboard. Middle-click pastes the last text selected in bliq, as with the X11 primary selection, or the clipboard if you copied something newer.
+- **Mouse like xterm**: double-click selects a word, triple-click a line, `Option+drag` a block. In mouse-aware TUI apps (`mc`, `htop`, `nvim`, `tmux`), clicks go to the app; hold `Shift` to select or to open the right-click menu.
+- **xterm key sequences** for `Ctrl/Shift/Alt` + arrows, `Home/End`, `PageUp/PageDown` and `F1–F12`, so shell and editor bindings from Linux keep working. Native Czech keyboard input (`@ # [ ] { } | \`) is preserved.
 
-## Binding `bliq toggle` to a System Shortcut (Bypasses Secure Input)
-The fastest way is right inside the app: open **Settings (`Cmd+,`) → Hotkey**, where you can install the native **macOS Quick Action** (`~/Library/Services/Toggle Bliq.workflow`) in one click, assign your preferred shortcut (e.g. `F12`), and see live status for each step. Both triggers work side by side without conflicts.
+The full list is in [Keyboard Shortcuts](#keyboard-shortcuts).
 
-Or manually:
-1. Open the macOS **Shortcuts** app and create a new shortcut.
-2. Add a **Run Shell Script** action with:
-   ```sh
-   /opt/homebrew/bin/bliq toggle
-   ```
-3. In the shortcut details (`i` icon), enable **Use as Quick Action** / **Services**, then assign a global keyboard shortcut in **System Settings → Keyboard → Keyboard Shortcuts → Services**.
+## Why bliq
 
-## Configuration (`~/.config/bliq/config.toml`)
+bliq was born out of the need of a Linux user who had to switch to macOS for work. It is deliberately a small app with minimal options and settings, built to be insanely fast — a tribute to and philosophical copy of **Yakuake**, which I happily used for years on Arch Linux. I also try to mirror Linux keybindings as closely as possible, so your muscle memory from Linux carries right over.
 
-All fields are optional:
+The name **bliq** (pronounced like the Czech word ***blik***) comes from Czech for a *blink* or a quick *flash* — capturing how a drop-down terminal should feel: appearing and disappearing in the blink of an eye, with a subtle `q` nod to Quake and Yakuake.
 
-```toml
-height_ratio = 1.0
-opacity = 0.85
-font_family = "Monaco"
-font_size = 15.0
-color_scheme = "macos_terminal"
-keymap_profile = "macos" # or "linux_swapped" if Ctrl↔Cmd are swapped at the OS level
-hot_scrollback_lines = 2000
-hotkey = "F12"          # or "" to disable the built-in global hotkey
-# shell = "/bin/zsh"
-term_env = "xterm-256color"
-cmd_c_sends_sigint_without_selection = true
-hide_on_focus_loss = true
-show_menu_bar_icon = false
-restore_session = true
-restore_ssh_sessions = true
-```
+## Features
+- **Instant GPU rendering (1 draw call)**: custom instanced WGSL shader on `wgpu` Metal + native macOS CoreText/CoreGraphics glyph atlas — supports `Monaco`, system symbols (`⏺`, `●`, `❯`), and full-color `Apple Color Emoji` with zero CPU text-layout overhead.
+- **Quake-style drop-down (`objc2-app-kit`)**: borderless full-width overlay on whichever display currently holds the cursor, works even over full-screen apps (`FullScreenAuxiliary | CanJoinAllSpaces`), stays out of the Dock (`Accessory`), and restores focus to the previous app when hidden.
+- **Window mode for screen sharing**: right-click → **Show as Window** turns the drop-down, tabs and all, into an ordinary resizable window that stays open, appears in the Dock and `Cmd+Tab` — meant for sharing a single window in Teams or Zoom. Press `F12` again to turn it back into the drop-down.
+- **macOS Secure Input workaround ("Safe Mode")**: the built-in live-configurable global hotkey (default `F12`) can run alongside a system-level trigger via the `bliq toggle` IPC command (`$TMPDIR/bliq-$USER.sock`, < 1 ms via the GCD main queue) with automatic double-trigger deduplication (450 ms window). In **Settings → Hotkey**, you can install a native macOS Quick Action in one click and verify each setup step live.
+- **Lazy standalone Settings window (`Cmd+,`)**: the main terminal runs in pure `winit` + `wgpu` Metal with zero GUI overhead; opening Settings lazily spawns a separate GPU window using `egui` (`General` + `Hotkey`) and drops it from memory as soon as it is closed.
+- **Session restore (`~/.config/bliq/session.toml`)**: persists open tabs (including 50/50 side-by-side splits via `Ctrl+Shift+E` / `Cmd+Shift+E`, switching panes with `Ctrl+Shift+Arrows` or mouse click), current working directories (`proc_pidinfo`), scrollback history, and active `ssh` sessions for automatic reconnection after restart.
+- **Low RAM footprint**: keeps only the active screen and the last `2000` lines per tab in memory; older scrollback is compressed in 256-line chunks with **LZ4** into an immediately unlinked temporary file in `$TMPDIR` with a 4-chunk LRU cache. When hidden, the window generates zero GPU load.
+
+## Keyboard Shortcuts
+
+Choose the keyboard profile in **Settings (`Cmd+,`) → General**. With `linux_swapped`, the keys
+are the physical keys on a keyboard whose `Ctrl` and `Cmd` are swapped in macOS, so `Super` is the
+Windows/Cmd key.
+
+| Action                  | `macos` (default)                   | `linux_swapped`                         |
+| ----------------------- | ----------------------------------- | --------------------------------------- |
+| Show / hide bliq        | `F12` (set in Settings → Hotkey)    | `F12` (set in Settings → Hotkey)        |
+| New tab                 | `Cmd+T`, `Ctrl+Shift+T`             | `Ctrl+Shift+T`                          |
+| Close tab               | `Cmd+W`, `Ctrl+Shift+W`             | `Ctrl+Shift+W`                          |
+| Next / previous tab     | `Cmd+Shift+→/←`, `Ctrl+(Shift+)Tab` | `Shift+→/←`, `Ctrl+(Shift+)Tab`         |
+| Go to tab 1–9           | `Cmd+1…9`                           | `Super+1…9`                             |
+| Split side by side      | `Cmd+Shift+E`, `Ctrl+Shift+E`       | `Ctrl+Shift+E`                          |
+| Focus left / right pane | `Ctrl+Shift+←/→`, mouse click       | `Ctrl+Shift+←/→`, mouse click           |
+| Copy                    | `Cmd+C`¹, `Ctrl+Shift+C`            | `Ctrl+Shift+C`, `Ctrl+C` with selection |
+| Paste                   | `Cmd+V`, `Ctrl+Shift+V`             | `Ctrl+V`, `Ctrl+Shift+V`                |
+| Paste last selection    | middle-click                        | middle-click                            |
+| Clear scrollback        | `Cmd+K`, `Ctrl+Shift+K`             | `Ctrl+Shift+K`                          |
+| Scroll by page          | `Shift+PageUp/PageDown`             | `Shift+PageUp/PageDown`                 |
+| Scroll by line          | mouse wheel                         | `Shift+↑/↓`, mouse wheel                |
+| Font size + / − / reset | `Cmd+=` / `Cmd+-` / `Cmd+0`         | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`          |
+| Settings                | `Cmd+,`                             | `Ctrl+,`                                |
+| Word left / right       | `Option+←/→`                        | `Ctrl+←/→`, `Alt+←/→`                   |
+| Delete word back / fwd  | `Option+Backspace/Delete`           | `Ctrl+Backspace/Delete`                 |
+| Line start / end        | `Cmd+←/→`                           | `Home` / `End`                          |
+
+¹ Without a selection, `Cmd+C` sends `Ctrl+C` (SIGINT) to the shell.
+
+Other `Ctrl` combinations (`Ctrl+C/D/R/L/W/Q` …) go straight to the shell. In TUI apps with
+mouse support (`mc`, `htop`, `nvim`, `tmux`), clicks go to the app as in xterm: hold `Shift` to
+select text, and use `Shift`+right-click (or right-click the tab bar) for the context menu.
 
 ## License
 

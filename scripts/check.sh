@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Enforce zero-network invariant for Bliq's own source and dependency tree.
+# Enforce zero-network invariant for bliq's own source and dependency tree.
 if grep -rnE '\b(std::net|TcpStream|TcpListener|UdpSocket|reqwest|ureq|hyper|surf|isahc|attohttpc|rustls|native_tls)\b' src/; then
     echo "ERROR: Forbidden network API or crate reference found in src/" >&2
     exit 1

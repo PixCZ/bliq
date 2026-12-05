@@ -6,11 +6,12 @@ Guide for coding agents working in this repository (`bliq`).
 
 ## Project
 
-**Bliq** is a lightweight, Metal-accelerated Quake-style drop-down terminal for macOS in pure Rust
+**bliq** is a lightweight, Metal-accelerated Quake-style drop-down terminal for macOS in pure Rust
 (`winit` + `wgpu` Metal + native CoreText/CoreGraphics glyph atlas + `alacritty_terminal`).
 
-What users see lives in `README.md`; the original specification is `SPEC.md` (where code differs,
-the code wins); architectural history and rationale live in `DEVLOG.md`.
+What users see lives in `README.md` (source build steps in `BUILDING.md`); the original
+specification is `SPEC.md` (where code differs, the code wins); architectural history and rationale
+live in `DEVLOG.md`.
 
 Core invariants:
 
@@ -19,7 +20,7 @@ Core invariants:
 - **Lean main terminal, lazy auxiliary UI**: the drop-down terminal renders in a single instanced
   `wgpu` Metal draw call (0 % CPU/GPU when hidden). The `egui` Settings window opens lazily on
   demand sharing `wgpu::Device`/`Queue` and is dropped on close.
-- **Zero network/telemetry**: the Bliq process itself uses only local PTY + Unix domain socket
+- **Zero network/telemetry**: the bliq process itself uses only local PTY + Unix domain socket
   IPC (`$TMPDIR/bliq-$USER.sock`) with no outbound network calls (user programs run inside
   terminal tabs are unrestricted).
 - **macOS Secure Input safe**: supports built-in `global-hotkey` alongside system Quick Action
@@ -44,8 +45,8 @@ Core invariants:
 | `src/config.rs`               | TOML config (`~/.config/bliq/config.toml`) and `/etc/shells` lookup         |
 | `src/ipc.rs`                  | Unix domain socket IPC server and client                                    |
 | `scripts/check.sh`            | Verification gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`) |
-| `scripts/bundle-app.sh`       | Builds signed `Bliq.app` bundle + `.icns` icon and optional `/Applications` |
-| `packaging/homebrew/bliq.rb`  | Source-build Homebrew formula (`Bliq.app`, `bin/bliq`, `brew services`)     |
+| `scripts/bundle-app.sh`       | Builds signed `bliq.app` bundle + `.icns` icon and optional `/Applications` |
+| `packaging/homebrew/bliq.rb`  | Source-build Homebrew formula (`bliq.app`, `bin/bliq`, `brew services`)     |
 | `.claude/rules/code-style.md` | Style, lint policy, UI paint-path, and file-layout conventions              |
 | `.claude/rules/testing.md`    | Verification commands, test scope, and isolation rules                      |
 
@@ -69,10 +70,30 @@ Follow Ponytail minimalism and `storytold/artcraft` discipline:
 - Full verification gate: `./scripts/check.sh` (`cargo fmt -- --check`,
   `cargo clippy --all-targets -- -D warnings`, `cargo test`)
 - Release binary: `cargo build --release` (`target/release/bliq`)
-- Pre-release dependency check: before every release, check for crate updates
-  (`cargo update --dry-run --verbose` and direct deps in `Cargo.toml` via `cargo info`), apply
-  compatible/supported updates, and verify with `./scripts/check.sh` and
-  `cargo build --release --locked`.
 - Never touch secrets or mutating user state (`~/Library/Services`, `~/.config/bliq`) in unit
   tests; use temp directories.
 - Markdown tables: pad cells with spaces so columns align in plain text.
+
+## Release & Distribution
+
+- **GitHub repositories (owner `PixCZ`, license `GPL-3.0-or-later`)**:
+  - Main app repo: `https://github.com/PixCZ/bliq` (`main` branch, annotated tags `vX.Y.Z`, GitHub
+    Releases).
+  - Homebrew tap repo: `https://github.com/PixCZ/homebrew-tap` (`Formula/bliq.rb`, installable via
+    `brew install PixCZ/tap/bliq`).
+- **Git & GitHub auth hygiene**: before committing or pushing in either `bliq` or `homebrew-tap`,
+  verify `gh api user --jq '.login'` returns `PixCZ` and that repo-local git config (`user.name`,
+  personal `user.email`, and repo-local `credential.helper` cleared then set to
+  `!/opt/homebrew/bin/gh auth git-credential`) is active rather than inherited global config or
+  keychain entries. Never embed email addresses in source, docs, or formulas.
+- **Release checklist**:
+  1. Check crate updates (`cargo update --dry-run --verbose` and direct deps in `Cargo.toml` via
+     `cargo info`), apply compatible/supported updates, and bump `version` in `Cargo.toml`.
+  2. Verify with `./scripts/check.sh` and `cargo build --release --locked`.
+  3. Commit on `main`, create annotated tag `vX.Y.Z`, push `main` + `vX.Y.Z` to `PixCZ/bliq`, and
+     publish a GitHub Release (`gh release create vX.Y.Z --repo PixCZ/bliq ...`).
+  4. Compute the release tarball SHA-256:
+     `curl -fsSL https://github.com/PixCZ/bliq/archive/refs/tags/vX.Y.Z.tar.gz | shasum -a 256`
+  5. Update `url` and `sha256` in `Formula/bliq.rb` in `PixCZ/homebrew-tap` (keep
+     `packaging/homebrew/bliq.rb` in sync as the reference copy), verify with
+     `ruby -c Formula/bliq.rb`, and push to `PixCZ/homebrew-tap`.

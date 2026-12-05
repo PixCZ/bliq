@@ -79,7 +79,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "Bliq — macOS Quake-style drop-down terminal\n\
+        "bliq — macOS Quake-style drop-down terminal\n\
          \n\
          USAGE:\n\
          \tbliq              Start the background terminal daemon (visible)\n\

@@ -1,4 +1,4 @@
-# Bliq — Zadání a architektura (macOS Yakuake náhrada v Rustu)
+# bliq — Zadání a architektura (macOS Yakuake náhrada v Rustu)
 
 ## 1. Cíl
 Lehký, Metalem akcelerovaný drop-down („Quake / Yakuake“) terminál pro macOS napsaný v Rustu (`winit` + `wgpu` Metal + nativní CoreText glyph atlas), s nízkou spotřebou paměti, podporou více tabů, obnovou relace, linuxovým chováním klávesnice a odkládáním scrollback historie na disk.
