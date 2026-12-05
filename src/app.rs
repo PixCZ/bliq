@@ -263,6 +263,8 @@ impl QuakeApp {
         let attrs = Window::default_attributes()
             .with_title("bliq")
             .with_decorations(false)
+            // The drop-down's size comes from height_ratio; window mode sets its own Resizable mask.
+            .with_resizable(false)
             .with_transparent(true)
             .with_inner_size(LogicalSize::new(1200.0, 720.0));
 
