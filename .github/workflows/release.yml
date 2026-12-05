@@ -10,7 +10,7 @@
 #   macros of dependencies never run where the token is.
 # - Build provenance: the SBOM and the bottle get a GitHub-signed attestation (SLSA, via Sigstore)
 #   naming this workflow and commit. Check a downloaded file with
-#   `gh attestation verify bliq-0.1.0.arm64_sequoia.bottle.tar.gz -R PixCZ/bliq`.
+#   `gh attestation verify <bottle or SBOM file> -R PixCZ/bliq`.
 # Actions are pinned to commit SHAs.
 name: Release
 
@@ -133,11 +133,12 @@ jobs:
       - name: Verify bottle
         run: |
           brew uninstall --formula pixcz/tap/bliq
-          brew install ./out/*.bottle.tar.gz
+          brew install ./out/*.bottle*.tar.gz
           brew test pixcz/tap/bliq
           codesign --verify --deep --strict --verbose=2 "$(brew --prefix pixcz/tap/bliq)/bliq.app"
 
-      # `brew bottle` writes `bliq--<ver>.<tag>.bottle.tar.gz`; the release URL name has one dash.
+      # `brew bottle` writes `bliq--<ver>.<tag>.bottle[.<rebuild>].tar.gz`; the release URL name has one
+      # dash. Globs below use `*.bottle*.tar.gz` to match the optional rebuild number.
       - name: Name bottle for the release URL
         working-directory: out
         run: |
@@ -171,7 +172,7 @@ jobs:
           path: out
 
       - name: Upload bottle to the release
-        run: gh release upload "$TAG" out/*.bottle.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+        run: gh release upload "$TAG" out/*.bottle*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
 
       # TAP_TOKEN: fine-grained token with Contents read/write on PixCZ/homebrew-tap only.
       - name: Push formula to the tap
@@ -196,4 +197,4 @@ jobs:
       - name: Build provenance (bottle)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: out/*.bottle.tar.gz
+          subject-path: out/*.bottle*.tar.gz
