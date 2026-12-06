@@ -1,6 +1,6 @@
 # bliq
 
-A lightweight, Metal-accelerated Quake / Yakuake drop-down terminal for macOS that tries to behave like a Linux terminal: shortcuts, clipboard and mouse work the way they do on Linux. Written in Rust (`winit` + `wgpu` Metal + native CoreText glyph atlas, `alacritty_terminal`, `objc2-app-kit`).
+A lightweight, Metal-accelerated Quake / Yakuake drop-down terminal for macOS that tries to behave like a Linux terminal: shortcuts, clipboard and mouse work the way they do on Linux. Written in Rust.
 
 ## Installation (Homebrew)
 
@@ -51,7 +51,7 @@ The full list is in [Keyboard Shortcuts](#keyboard-shortcuts).
 
 bliq was born out of the need of a Linux user who had to switch to macOS for work. It is deliberately a small app with minimal options and settings, built to be insanely fast — a tribute to and philosophical copy of **Yakuake**, which I happily used for years on Arch Linux. I also try to mirror Linux keybindings as closely as possible, so your muscle memory from Linux carries right over.
 
-The name **bliq** (pronounced like the Czech word ***blik***) comes from Czech for a *blink* or a quick *flash* — capturing how a drop-down terminal should feel: appearing and disappearing in the blink of an eye, with a subtle `q` nod to Quake and Yakuake.
+The name **bliq** (pronounced /blɪk/, like *blick*, rhyming with *click*) comes from the Czech word ***blik***, meaning a *blink* or a quick *flash* — capturing how a drop-down terminal should feel: appearing and disappearing in the blink of an eye, with a subtle `q` nod to Quake and Yakuake.
 
 ## Features
 - **Instant GPU rendering (1 draw call)**: custom instanced WGSL shader on `wgpu` Metal + native macOS CoreText/CoreGraphics glyph atlas — supports `Monaco`, system symbols (`⏺`, `●`, `❯`), and full-color `Apple Color Emoji` with zero CPU text-layout overhead.
