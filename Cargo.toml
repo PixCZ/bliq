@@ -1,6 +1,6 @@
 [package]
 name = "bliq"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Lightweight Metal-accelerated Quake-style drop-down terminal for macOS"
 license = "GPL-3.0-or-later"
