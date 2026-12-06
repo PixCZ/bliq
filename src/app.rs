@@ -30,8 +30,8 @@ use crate::keymap::{
 };
 #[cfg(target_os = "macos")]
 use crate::macos;
-use crate::scrollback::{CellStyle, RgbColor};
-use crate::session::SavedSession;
+use crate::scrollback::{CellStyle, RgbColor, StoredColor};
+use crate::session::{PaneScrollback, SavedSession};
 use crate::settings_ui::{SettingsAction, SettingsWindow, SettingsWindowEvent};
 use crate::terminal::{PaneSide, SpawnGrid, TabManager, TerminalSnapshot, WakeupCallback};
 
@@ -56,8 +56,13 @@ pub enum UserEvent {
     TrayNewTab,
     TraySettings,
     TrayQuit,
+    /// SIGTERM/SIGINT/SIGHUP (launchd stopping the agent, logout, shutdown).
+    Terminate,
     ContextAction(ContextAction),
-    FontSelected { family: String, size: f32 },
+    FontSelected {
+        family: String,
+        size: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -454,7 +459,7 @@ impl QuakeApp {
         self.tabs.set_window_visible(false);
     }
 
-    fn spawn_session_op(&mut self, op: Option<SavedSession>) {
+    fn spawn_session_op(&mut self, op: Option<SavedSession>, panes: Vec<PaneScrollback>) {
         let seq = self.session_save_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let latest = Arc::clone(&self.session_save_seq);
         let lock = Arc::clone(&self.session_save_lock);
@@ -463,42 +468,35 @@ impl QuakeApp {
             if latest.load(Ordering::Acquire) != seq {
                 return;
             }
-            let res = match op {
-                Some(session) => session.save(),
-                None => SavedSession::clear(),
-            };
-            if let Err(err) = res {
+            if let Err(err) = SavedSession::persist(op.as_ref(), panes) {
                 log::warn!("Failed to update session file: {err}");
             }
         });
     }
 
     fn save_session_async(&mut self) {
+        let (session, panes) = self.export_session();
+        self.spawn_session_op(session, panes);
+    }
+
+    /// `None` when nothing should be restored next launch.
+    fn export_session(&mut self) -> (Option<SavedSession>, Vec<PaneScrollback>) {
         if !self.config.restore_session || self.tabs.is_empty() {
-            self.spawn_session_op(None);
-            return;
+            return (None, Vec::new());
         }
-        let session = self.tabs.export_session();
-        self.spawn_session_op((!session.tabs.is_empty()).then_some(session));
+        let (session, panes) = self.tabs.export_session();
+        if session.tabs.is_empty() {
+            return (None, Vec::new());
+        }
+        (Some(session), panes)
     }
 
     fn save_session_sync(&mut self) {
         let _seq = self.session_save_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _guard = self
-            .session_save_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let res = if !self.config.restore_session || self.tabs.is_empty() {
-            SavedSession::clear()
-        } else {
-            let session = self.tabs.export_session();
-            if session.tabs.is_empty() {
-                SavedSession::clear()
-            } else {
-                session.save()
-            }
-        };
-        if let Err(err) = res {
+        let lock = Arc::clone(&self.session_save_lock);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (session, panes) = self.export_session();
+        if let Err(err) = SavedSession::persist(session.as_ref(), panes) {
             log::warn!("Failed to save session: {err}");
         }
     }
@@ -696,10 +694,7 @@ impl QuakeApp {
                 self.request_redraw();
             }
             ContextAction::OpenSettings => self.toggle_settings(event_loop),
-            ContextAction::Quit => {
-                self.save_session_sync();
-                event_loop.exit();
-            }
+            ContextAction::Quit => event_loop.exit(),
         }
     }
 
@@ -927,7 +922,7 @@ impl QuakeApp {
                     Err(err) => format!("Save failed: {err}"),
                 };
                 if !self.config.restore_session {
-                    self.spawn_session_op(None);
+                    self.spawn_session_op(None, Vec::new());
                 }
                 if let Some(sw) = &mut self.settings_window {
                     sw.set_status(msg);
@@ -965,7 +960,7 @@ impl QuakeApp {
                     self.tabs.set_color_scheme(self.config.color_scheme);
                 }
                 if prev_restore_session && !self.config.restore_session {
-                    self.spawn_session_op(None);
+                    self.spawn_session_op(None, Vec::new());
                 }
                 if (self.config.opacity - prev_opacity).abs() > f32::EPSILON
                     || self.config.color_scheme != prev_scheme
@@ -1786,6 +1781,15 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
         }
     }
 
+    /// Every exit path ends here (quit actions, `applicationWillTerminate`, signals), so the
+    /// session is saved once. Skipped when startup failed before tabs existed, so a failed launch
+    /// does not wipe the saved session.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            self.save_session_sync();
+        }
+    }
+
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Wakeup => {
@@ -1808,10 +1812,7 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
                     self.show_window();
                     self.spawn_new_tab();
                 }
-                IpcCommand::Quit => {
-                    self.save_session_sync();
-                    event_loop.exit();
-                }
+                IpcCommand::Quit => event_loop.exit(),
             },
             UserEvent::HotkeyToggle | UserEvent::TrayToggle => {
                 if !self.is_window_visible() {
@@ -1829,10 +1830,7 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
                 self.show_window();
                 self.open_settings(event_loop);
             }
-            UserEvent::TrayQuit => {
-                self.save_session_sync();
-                event_loop.exit();
-            }
+            UserEvent::TrayQuit | UserEvent::Terminate => event_loop.exit(),
             UserEvent::ContextAction(action) => self.apply_context_action(event_loop, action),
             UserEvent::FontSelected { family, size } => {
                 self.config.font_family = family;
@@ -1867,10 +1865,7 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
             // The close button exists only in window mode; it hides back to the drop-down.
             #[cfg(target_os = "macos")]
             WindowEvent::CloseRequested if macos::is_windowed() => self.hide_window(),
-            WindowEvent::CloseRequested => {
-                self.save_session_sync();
-                event_loop.exit();
-            }
+            WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(new_size) => {
                 if let (Some(gpu), Some(w)) = (&mut self.gpu, &self.window) {
                     let scale = w.scale_factor() as f32;
@@ -2200,11 +2195,15 @@ fn px_to_pane_cell(
 }
 
 fn style_fg_rgba(style: &CellStyle, fg_default: [f32; 4], palette: &ColorPalette) -> [f32; 4] {
-    let mut rgb = style
-        .fg
+    let fg_color = match style.fg {
+        StoredColor::Ansi(idx @ 0..=7) if style.bold && !style.dim => StoredColor::Ansi(idx + 8),
+        other => other,
+    };
+    let mut rgb = fg_color
         .resolve(palette)
         .map_or(fg_default, |c| rgb_to_rgba(c, 1.0));
-    if style.bold {
+    if style.bold && !style.dim && matches!(style.fg, StoredColor::Default | StoredColor::DefaultFg)
+    {
         let bump = 24.0 / 255.0;
         rgb[0] = (rgb[0] + bump).min(1.0);
         rgb[1] = (rgb[1] + bump).min(1.0);
@@ -2586,6 +2585,7 @@ fn setup_menus(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ColorScheme;
 
     #[test]
     fn formatted_hotkeys_parse_via_global_hotkey() {
@@ -2695,5 +2695,75 @@ mod tests {
         assert!(!should_report_mouse_input(true, false, false, true, false));
         // Pressing Shift mid-drag in a TUI still delivers the matching release event to the TUI.
         assert!(should_report_mouse_input(true, true, false, false, true));
+    }
+
+    #[test]
+    fn bold_promotes_standard_ansi_colors_to_bright_variants() {
+        let fg_default = [0.5, 0.5, 0.5, 1.0];
+        for scheme in [ColorScheme::MacosTerminal, ColorScheme::Iterm2] {
+            let palette = scheme.palette();
+            let bold_blue = CellStyle {
+                fg: StoredColor::Ansi(4),
+                bold: true,
+                ..CellStyle::default()
+            };
+            assert_eq!(
+                style_fg_rgba(&bold_blue, fg_default, palette),
+                triple_rgba(palette.ansi_16[12], 1.0)
+            );
+
+            let normal_blue = CellStyle {
+                fg: StoredColor::Ansi(4),
+                bold: false,
+                ..CellStyle::default()
+            };
+            assert_eq!(
+                style_fg_rgba(&normal_blue, fg_default, palette),
+                triple_rgba(palette.ansi_16[4], 1.0)
+            );
+
+            let bold_dim_blue = CellStyle {
+                fg: StoredColor::Ansi(4),
+                bold: true,
+                dim: true,
+                ..CellStyle::default()
+            };
+            let mut expected_dim_blue = triple_rgba(palette.ansi_16[4], 1.0);
+            expected_dim_blue[3] = 0.6;
+            assert_eq!(
+                style_fg_rgba(&bold_dim_blue, fg_default, palette),
+                expected_dim_blue
+            );
+
+            let bold_bright_blue = CellStyle {
+                fg: StoredColor::Ansi(12),
+                bold: true,
+                ..CellStyle::default()
+            };
+            assert_eq!(
+                style_fg_rgba(&bold_bright_blue, fg_default, palette),
+                triple_rgba(palette.ansi_16[12], 1.0)
+            );
+        }
+
+        let bold_default = CellStyle {
+            fg: StoredColor::Default,
+            bold: true,
+            ..CellStyle::default()
+        };
+        let bump = 24.0 / 255.0;
+        assert_eq!(
+            style_fg_rgba(
+                &bold_default,
+                fg_default,
+                ColorScheme::MacosTerminal.palette()
+            ),
+            [
+                (fg_default[0] + bump).min(1.0),
+                (fg_default[1] + bump).min(1.0),
+                (fg_default[2] + bump).min(1.0),
+                1.0,
+            ]
+        );
     }
 }

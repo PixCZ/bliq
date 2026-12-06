@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use bliq::app::{QuakeApp, UserEvent};
 use bliq::config::Config;
 use bliq::ipc::{self, IpcCommand};
-use winit::event_loop::EventLoop;
+use winit::event_loop::{EventLoop, EventLoopProxy};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::EventLoopBuilderExtMacOS;
 
@@ -69,6 +69,8 @@ fn main() -> ExitCode {
         }
     };
 
+    #[cfg(target_os = "macos")]
+    forward_termination_signals(event_loop.create_proxy());
     let mut app = QuakeApp::new(event_loop.create_proxy(), config, start_hidden);
     match event_loop.run_app(&mut app) {
         Ok(()) => ExitCode::SUCCESS,
@@ -93,4 +95,42 @@ fn print_usage() {
          \tbliq new-tab      Open a new tab and show the window\n\
          \tbliq quit         Save session and quit the running daemon"
     );
+}
+
+/// Turns SIGTERM/SIGINT/SIGHUP into a normal event-loop exit so `QuakeApp::exiting` saves the
+/// session; the default action would kill the process mid-session. A second signal exits at once
+/// in case the main thread is stuck. Signals inherited as ignored (`nohup`, background jobs) stay
+/// ignored.
+#[cfg(target_os = "macos")]
+fn forward_termination_signals(proxy: EventLoopProxy<UserEvent>) {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let wanted = [SIGTERM, SIGINT, SIGHUP].into_iter().filter(|&sig| {
+        let mut old = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+        // SAFETY: a null `act` only queries the current disposition into `old`, a valid,
+        // zero-initialized `sigaction` that outlives the call.
+        let rc = unsafe { libc::sigaction(sig, std::ptr::null(), old.as_mut_ptr()) };
+        // SAFETY: zero-initialized `sigaction` is a valid value, filled in by the call on success.
+        rc != 0 || unsafe { old.assume_init() }.sa_sigaction != libc::SIG_IGN
+    });
+    let mut signals = match signal_hook::iterator::Signals::new(wanted) {
+        Ok(signals) => signals,
+        Err(err) => {
+            log::warn!("Failed to install signal handlers: {err}");
+            return;
+        }
+    };
+    let spawned = std::thread::Builder::new()
+        .name("bliq-signals".into())
+        .spawn(move || {
+            let mut forever = signals.forever();
+            if forever.next().is_some() {
+                let _ = proxy.send_event(UserEvent::Terminate);
+            }
+            if forever.next().is_some() {
+                std::process::exit(1);
+            }
+        });
+    if let Err(err) = spawned {
+        log::warn!("Failed to spawn signal thread: {err}");
+    }
 }

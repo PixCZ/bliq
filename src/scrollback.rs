@@ -1,7 +1,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::ColorPalette;
@@ -17,6 +18,18 @@ pub const DEFAULT_MAX_COLD_LINES: usize = 100_000;
 
 /// Maximum number of decompressed chunks kept in the in-memory LRU cache.
 const CACHE_CAPACITY: usize = 4;
+
+/// Cap on one pane's saved scrollback file; the oldest chunks are dropped beyond it.
+pub const MAX_SAVED_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Header of a saved scrollback file, followed by `[line_count u32][len u32][LZ4 chunk]` records.
+const SAVED_MAGIC: &[u8] = b"BLIQSB01";
+
+/// Upper bound on a chunk's decompressed size, so a corrupt length prefix cannot request a huge
+/// allocation (256 rows of even very wide, heavily styled lines stay far below it).
+const MAX_RAW_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+/// Saved files stay near `MAX_SAVED_BYTES`, though the newest chunk is kept whatever its size.
+const MAX_LOAD_BYTES: u64 = MAX_SAVED_BYTES + 2 * MAX_RAW_CHUNK_BYTES as u64;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -110,6 +123,14 @@ pub struct StoredLine {
 struct ChunkMeta {
     offset: u64,
     compressed_len: u32,
+}
+
+/// Point-in-time copy of a pane's scrollback that can be written to disk without holding the PTY
+/// lock: duplicated handles to the append-only segment files, their chunk index, and the newer
+/// lines that are not compressed yet.
+pub struct ScrollbackSnapshot {
+    segments: Vec<(File, Vec<ChunkMeta>)>,
+    tail: Vec<StoredLine>,
 }
 
 /// Cold, disk-spilled scrollback buffer backed by rotating unlinked LZ4-compressed temp files.
@@ -218,8 +239,63 @@ impl ColdScrollback {
         self.curr_bytes = 0;
         self.pending.clear();
         self.cache.clear();
-        let _ = self.curr_file.set_len(0);
-        let _ = self.curr_file.seek(SeekFrom::Start(0));
+        // A fresh file rather than truncation: a running session save may still read the old one
+        // through its dup'd descriptor.
+        match create_unlinked_temp_file() {
+            Ok(file) => self.curr_file = file,
+            Err(_) => {
+                let _ = self.curr_file.set_len(0);
+                let _ = self.curr_file.seek(SeekFrom::Start(0));
+            }
+        }
+    }
+
+    /// Snapshots the spilled chunks plus the pending lines followed by `newer` (hot history and
+    /// screen rows, oldest first) for `ScrollbackSnapshot::write_to`.
+    pub fn snapshot(&self, newer: Vec<StoredLine>) -> io::Result<ScrollbackSnapshot> {
+        let mut segments = Vec::with_capacity(2);
+        if let Some(prev) = &self.prev_file {
+            segments.push((prev.try_clone()?, self.prev_chunks.clone()));
+        }
+        segments.push((self.curr_file.try_clone()?, self.curr_chunks.clone()));
+        let mut tail = self.pending.clone();
+        tail.extend(newer);
+        Ok(ScrollbackSnapshot { segments, tail })
+    }
+
+    /// Appends a file written by `ScrollbackSnapshot::write_to`. Full chunks are copied as they
+    /// are; only a partial chunk is decoded, because every spilled chunk must hold `CHUNK_SIZE`
+    /// lines for `get_line` to find them.
+    pub fn load_saved(&mut self, path: &Path) -> io::Result<()> {
+        let mut data = Vec::new();
+        File::open(path)?
+            .take(MAX_LOAD_BYTES + 1)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_LOAD_BYTES {
+            return Err(invalid_data("scrollback file too large"));
+        }
+        let mut buf = data
+            .strip_prefix(SAVED_MAGIC)
+            .ok_or_else(|| invalid_data("not a bliq scrollback file"))?;
+        while !buf.is_empty() {
+            let (Some(line_count), Some(len)) = (read_u32(&mut buf), read_u32(&mut buf)) else {
+                return Err(invalid_data("truncated scrollback file"));
+            };
+            let chunk = take_bytes(&mut buf, len as usize)
+                .ok_or_else(|| invalid_data("truncated scrollback file"))?;
+            if line_count as usize == CHUNK_SIZE && self.pending.is_empty() {
+                // Decoded only to validate; the compressed bytes are reused as they are.
+                if decompress_chunk(chunk)?.len() != CHUNK_SIZE {
+                    return Err(invalid_data("scrollback chunk line count mismatch"));
+                }
+                self.append_chunk(chunk, CHUNK_SIZE)?;
+            } else {
+                for line in decompress_chunk(chunk)? {
+                    self.push_line(line)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns total bytes occupied by compressed chunks on disk.
@@ -236,25 +312,27 @@ impl ColdScrollback {
             return Ok(());
         }
 
-        let raw = encode_chunk(&self.pending)?;
-        let compressed = lz4_flex::compress_prepend_size(&raw);
-        let compressed_len = u32::try_from(compressed.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "compressed chunk too large")
-        })?;
-        let line_count = u32::try_from(self.pending.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk line count overflow"))?;
+        let compressed = compress_chunk(&self.pending)?;
+        self.append_chunk(&compressed, self.pending.len())?;
+        self.pending.clear();
+        Ok(())
+    }
+
+    /// Writes one compressed chunk of `line_count` lines and rotates segments when one is full.
+    fn append_chunk(&mut self, compressed: &[u8], line_count: usize) -> io::Result<()> {
+        let compressed_len = u32::try_from(compressed.len())
+            .map_err(|_| invalid_data("compressed chunk too large"))?;
 
         let offset = self.curr_bytes;
         self.curr_file.seek(SeekFrom::Start(offset))?;
-        self.curr_file.write_all(&compressed)?;
+        self.curr_file.write_all(compressed)?;
 
         self.curr_chunks.push(ChunkMeta {
             offset,
             compressed_len,
         });
         self.curr_bytes = offset + u64::from(compressed_len);
-        self.curr_lines += line_count as usize;
-        self.pending.clear();
+        self.curr_lines += line_count;
 
         if self.curr_bytes >= self.max_segment_bytes || self.curr_lines >= self.max_segment_lines {
             let new_curr = create_unlinked_temp_file()?;
@@ -296,11 +374,7 @@ impl ColdScrollback {
         let mut compressed = vec![0u8; meta.compressed_len as usize];
         file.read_exact(&mut compressed)?;
 
-        let raw = lz4_flex::decompress_size_prepended(&compressed)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        let lines = decode_chunk(&raw).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "corrupt scrollback chunk")
-        })?;
+        let lines = decompress_chunk(&compressed)?;
 
         if self.cache.len() >= CACHE_CAPACITY {
             self.cache.remove(0);
@@ -308,6 +382,81 @@ impl ColdScrollback {
         self.cache.push((chunk_idx, lines));
         Ok(())
     }
+}
+
+impl ScrollbackSnapshot {
+    /// Writes the snapshot as a saved scrollback file (0600, atomically replaced), keeping the
+    /// newest chunks that fit in `max_bytes` (at least the newest one). Spilled chunks are copied
+    /// compressed with positional reads, which leave the live buffer's file offset alone.
+    pub fn write_to(&self, path: &Path, max_bytes: u64) -> io::Result<()> {
+        let mut newest_first: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut used = 0u64;
+        let mut fits = |len: usize, kept: usize| {
+            let fits = kept == 0 || used + len as u64 <= max_bytes;
+            if fits {
+                used += len as u64;
+            }
+            fits
+        };
+
+        'collect: {
+            for lines in self.tail.chunks(CHUNK_SIZE).rev() {
+                let compressed = compress_chunk(lines)?;
+                if !fits(compressed.len(), newest_first.len()) {
+                    break 'collect;
+                }
+                newest_first.push((lines.len(), compressed));
+            }
+            for (file, chunks) in self.segments.iter().rev() {
+                for meta in chunks.iter().rev() {
+                    if !fits(meta.compressed_len as usize, newest_first.len()) {
+                        break 'collect;
+                    }
+                    let mut compressed = vec![0u8; meta.compressed_len as usize];
+                    file.read_exact_at(&mut compressed, meta.offset)?;
+                    newest_first.push((CHUNK_SIZE, compressed));
+                }
+            }
+        }
+
+        let mut out =
+            Vec::with_capacity(SAVED_MAGIC.len() + used as usize + 8 * newest_first.len());
+        out.extend_from_slice(SAVED_MAGIC);
+        for (line_count, compressed) in newest_first.iter().rev() {
+            let line_count = u32::try_from(*line_count)
+                .map_err(|_| invalid_data("chunk line count overflow"))?;
+            let len = u32::try_from(compressed.len())
+                .map_err(|_| invalid_data("compressed chunk too large"))?;
+            out.extend_from_slice(&line_count.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(compressed);
+        }
+        crate::config::write_private_file(path, &out)
+    }
+}
+
+fn invalid_data(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn compress_chunk(lines: &[StoredLine]) -> io::Result<Vec<u8>> {
+    Ok(lz4_flex::compress_prepend_size(&encode_chunk(lines)?))
+}
+
+/// Decompressed size from the chunk's LZ4 length prefix, rejected above `MAX_RAW_CHUNK_BYTES`.
+fn raw_chunk_len(compressed: &[u8]) -> io::Result<usize> {
+    let mut prefix = compressed;
+    match read_u32(&mut prefix) {
+        Some(len) if (len as usize) <= MAX_RAW_CHUNK_BYTES => Ok(len as usize),
+        _ => Err(invalid_data("corrupt scrollback chunk")),
+    }
+}
+
+fn decompress_chunk(compressed: &[u8]) -> io::Result<Vec<StoredLine>> {
+    raw_chunk_len(compressed)?;
+    let raw = lz4_flex::decompress_size_prepended(compressed)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    decode_chunk(&raw).ok_or_else(|| invalid_data("corrupt scrollback chunk"))
 }
 
 fn encode_chunk(lines: &[StoredLine]) -> io::Result<Vec<u8>> {
@@ -669,5 +818,44 @@ mod tests {
         assert!(sb.compressed_bytes() < 64 * 1024);
         assert_eq!(sb.get_line(0), Some(&sample_line(CHUNK_SIZE * 2)));
         assert_eq!(sb.get_line(CHUNK_SIZE + 9), Some(&sample_line(total - 1)));
+    }
+
+    #[test]
+    fn saved_scrollback_round_trips_and_caps_to_newest_lines() {
+        let dir = std::env::temp_dir().join(format!("bliq-sb-test-{}", std::process::id()));
+        let path = dir.join("pane.lz4");
+        let mut sb = ColdScrollback::new().unwrap();
+        for i in 0..1_000 {
+            sb.push_line(sample_line(i)).unwrap();
+        }
+        let newer: Vec<StoredLine> = (1_000..1_100).map(sample_line).collect();
+        let snapshot = sb.snapshot(newer).unwrap();
+
+        snapshot.write_to(&path, u64::MAX).unwrap();
+        let mut loaded = ColdScrollback::new().unwrap();
+        loaded.load_saved(&path).unwrap();
+        assert_eq!(loaded.total_lines(), 1_100);
+        for i in 0..1_100 {
+            assert_eq!(loaded.get_line(i), Some(&sample_line(i)), "line {i}");
+        }
+
+        // A cap below one chunk still keeps the newest chunk, as a contiguous suffix.
+        snapshot.write_to(&path, 1).unwrap();
+        let mut capped = ColdScrollback::new().unwrap();
+        capped.load_saved(&path).unwrap();
+        let kept = capped.total_lines();
+        assert!(kept > 0 && kept < 1_100, "kept {kept}");
+        for i in 0..kept {
+            assert_eq!(capped.get_line(i), Some(&sample_line(1_100 - kept + i)));
+        }
+
+        // Corrupt files fail without panicking.
+        let body = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &body[..body.len() - 5]).unwrap();
+        assert!(ColdScrollback::new().unwrap().load_saved(&path).is_err());
+        std::fs::write(&path, b"NOTBLIQ!").unwrap();
+        assert!(ColdScrollback::new().unwrap().load_saved(&path).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

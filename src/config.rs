@@ -60,31 +60,33 @@ const MACOS_TERMINAL_PALETTE: ColorPalette = ColorPalette {
     ],
 };
 
+// ColorSync sRGB equivalents of iTerm2 Default's macOS Calibrated (Generic RGB) colors,
+// since wgpu renders directly to sRGB `Bgra8Unorm`.
 const ITERM2_PALETTE: ColorPalette = ColorPalette {
-    fg: [187, 187, 187],
+    fg: [199, 199, 199],
     bg: [0, 0, 0],
     tab_bar_bg: [24, 24, 26],
     tab_active_bg: [54, 54, 60],
     tab_inactive_bg: [34, 34, 38],
-    selection_bg: [181, 213, 255],
-    cursor: [187, 187, 187],
-    cursor_block: [187, 187, 187],
+    selection_bg: [193, 222, 255],
+    cursor: [199, 199, 199],
+    cursor_block: [199, 199, 199],
     ansi_16: [
         [0, 0, 0],
-        [187, 0, 0],
-        [0, 187, 0],
-        [187, 187, 0],
-        [0, 0, 187],
-        [187, 0, 187],
-        [0, 187, 187],
-        [187, 187, 187],
-        [85, 85, 85],
-        [255, 85, 85],
-        [85, 255, 85],
-        [255, 255, 85],
-        [85, 85, 255],
-        [255, 85, 255],
-        [85, 255, 255],
+        [201, 27, 0],
+        [0, 194, 0],
+        [199, 196, 0],
+        [2, 37, 199],
+        [202, 48, 199],
+        [0, 197, 199],
+        [199, 199, 199],
+        [104, 104, 104],
+        [255, 110, 103],
+        [95, 250, 104],
+        [255, 252, 103],
+        [104, 113, 255],
+        [255, 119, 255],
+        [96, 253, 255],
         [255, 255, 255],
     ],
 };
@@ -311,7 +313,7 @@ fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
 }
 
 /// Atomically writes `body` to `path` via a sibling `0600` temp file, ensuring `0700` on private parent dirs.
-pub(crate) fn write_private_file(path: &Path, body: &str) -> io::Result<()> {
+pub(crate) fn write_private_file(path: &Path, body: impl AsRef<[u8]>) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -339,7 +341,8 @@ pub(crate) fn write_private_file(path: &Path, body: &str) -> io::Result<()> {
         }
     };
 
-    if let Err(err) = file.write_all(body.as_bytes()) {
+    // fsync before the rename so a crash right after cannot leave an empty file in place.
+    if let Err(err) = file.write_all(body.as_ref()).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(err);

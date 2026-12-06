@@ -1,6 +1,6 @@
 [package]
 name = "bliq"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Lightweight Metal-accelerated Quake-style drop-down terminal for macOS"
 license = "GPL-3.0-or-later"
@@ -28,6 +28,7 @@ env_logger = { version = "0.11", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+signal-hook = "0.4"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString", "NSURL"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [

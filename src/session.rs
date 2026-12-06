@@ -1,10 +1,16 @@
 //! Session persistence (`~/.config/bliq/session.toml`) for restoring tabs, CWD, scrollback, and SSH.
+//! Each pane's scrollback is a compressed file in `~/.config/bliq/scrollback/` named by its tab.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+use crate::scrollback::{MAX_SAVED_BYTES, ScrollbackSnapshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
@@ -19,11 +25,21 @@ pub struct SavedTab {
     pub title: String,
     pub cwd: Option<PathBuf>,
     pub ssh_command: Option<Vec<String>>,
-    pub scrollback_lines: Vec<String>,
+    /// File name in `SavedSession::scrollback_dir`.
+    pub scrollback_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub right_pane: Option<Box<SavedTab>>,
     #[serde(skip_serializing_if = "is_false")]
     pub right_focused: bool,
+}
+
+/// One pane's changed scrollback to write with the session. `written` records the content
+/// generation once the file is on disk, so later saves skip the pane until it changes again.
+pub struct PaneScrollback {
+    pub file: String,
+    pub generation: u64,
+    pub written: Arc<AtomicU64>,
+    pub snapshot: ScrollbackSnapshot,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -40,6 +56,17 @@ impl SavedSession {
                     .join("bliq")
                     .join("session.toml")
             })
+    }
+
+    pub fn scrollback_dir() -> Option<PathBuf> {
+        Some(Self::default_path()?.parent()?.join("scrollback"))
+    }
+
+    /// Path of a saved scrollback file; `None` unless `name` is a plain file name, so a hand-edited
+    /// session cannot point outside the scrollback directory.
+    pub fn scrollback_path(name: &str) -> Option<PathBuf> {
+        let plain = !name.starts_with('.') && Path::new(name).file_name() == Some(name.as_ref());
+        plain.then(|| Self::scrollback_dir().map(|dir| dir.join(name)))?
     }
 
     pub fn load() -> Option<Self> {
@@ -80,11 +107,56 @@ impl SavedSession {
         crate::config::write_private_file(path, &body)
     }
 
-    pub fn clear() -> io::Result<()> {
-        let Some(path) = Self::default_path() else {
-            return Ok(());
+    /// Writes the panes' scrollback files, then the session (`None` removes it), then deletes
+    /// scrollback files the session no longer names.
+    pub fn persist(session: Option<&Self>, panes: Vec<PaneScrollback>) -> io::Result<()> {
+        let (Some(path), Some(dir)) = (Self::default_path(), Self::scrollback_dir()) else {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                "HOME environment variable is not set",
+            ));
         };
-        Self::clear_at(&path)
+        Self::persist_at(session, panes, &path, &dir)
+    }
+
+    fn persist_at(
+        session: Option<&Self>,
+        panes: Vec<PaneScrollback>,
+        path: &Path,
+        dir: &Path,
+    ) -> io::Result<()> {
+        for pane in panes {
+            match pane
+                .snapshot
+                .write_to(&dir.join(&pane.file), MAX_SAVED_BYTES)
+            {
+                Ok(()) => pane.written.store(pane.generation, Ordering::Release),
+                Err(err) => log::warn!("Failed to save scrollback {}: {err}", pane.file),
+            }
+        }
+        match session {
+            Some(session) => session.save_to(path)?,
+            None => Self::clear_at(path)?,
+        }
+
+        let keep: HashSet<&str> = session
+            .into_iter()
+            .flat_map(|s| &s.tabs)
+            .flat_map(|tab| std::iter::once(tab).chain(tab.right_pane.as_deref()))
+            .filter_map(|tab| tab.scrollback_file.as_deref())
+            .collect();
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_none_or(|name| !keep.contains(name)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
     }
 
     pub fn clear_at(path: &Path) -> io::Result<()> {
@@ -151,14 +223,14 @@ mod tests {
                     title: "zsh".to_owned(),
                     cwd: Some(PathBuf::from("/tmp")),
                     ssh_command: None,
-                    scrollback_lines: vec!["line 1".to_owned(), "line 2".to_owned()],
+                    scrollback_file: Some("a-1.lz4".to_owned()),
                     ..SavedTab::default()
                 },
                 SavedTab {
                     title: "prod".to_owned(),
                     cwd: Some(PathBuf::from("/Users/test")),
                     ssh_command: Some(vec!["ssh".to_owned(), "user@example.com".to_owned()]),
-                    scrollback_lines: vec!["connected".to_owned()],
+                    scrollback_file: Some("a-2.lz4".to_owned()),
                     ..SavedTab::default()
                 },
             ],
@@ -183,12 +255,12 @@ mod tests {
                     title: "left".to_owned(),
                     cwd: Some(PathBuf::from("/tmp")),
                     ssh_command: None,
-                    scrollback_lines: vec!["l1".to_owned()],
+                    scrollback_file: Some("l.lz4".to_owned()),
                     right_pane: Some(Box::new(SavedTab {
                         title: "right".to_owned(),
                         cwd: Some(PathBuf::from("/var")),
                         ssh_command: Some(vec!["ssh".to_owned(), "host".to_owned()]),
-                        scrollback_lines: vec!["r1".to_owned()],
+                        scrollback_file: Some("r.lz4".to_owned()),
                         ..SavedTab::default()
                     })),
                     right_focused: true,
@@ -230,6 +302,69 @@ scrollback_lines = ["hello"]
         assert!(!legacy.tabs[0].right_focused);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_writes_named_scrollback_and_prunes_the_rest() {
+        let root = std::env::temp_dir().join(format!("bliq-persist-{}", std::process::id()));
+        let path = root.join("session.toml");
+        let dir = root.join("scrollback");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("stale.lz4"), b"old").unwrap();
+
+        let mut cold = crate::scrollback::ColdScrollback::new().unwrap();
+        cold.push_line(crate::scrollback::StoredLine {
+            text: "hello".to_owned(),
+            runs: Vec::new(),
+            wrapped: false,
+        })
+        .unwrap();
+        let written = Arc::new(AtomicU64::new(u64::MAX));
+        let pane = PaneScrollback {
+            file: "pane.lz4".to_owned(),
+            generation: 7,
+            written: Arc::clone(&written),
+            snapshot: cold.snapshot(Vec::new()).unwrap(),
+        };
+        let session = SavedSession {
+            active_tab: 0,
+            tabs: vec![SavedTab {
+                scrollback_file: Some("pane.lz4".to_owned()),
+                ..SavedTab::default()
+            }],
+        };
+
+        SavedSession::persist_at(Some(&session), vec![pane], &path, &dir).unwrap();
+        assert_eq!(written.load(Ordering::Acquire), 7);
+        assert!(dir.join("pane.lz4").exists());
+        assert!(
+            !dir.join("stale.lz4").exists(),
+            "unreferenced files are pruned"
+        );
+        assert_eq!(SavedSession::load_from(&path), Some(session));
+
+        SavedSession::persist_at(None, Vec::new(), &path, &dir).unwrap();
+        assert!(!path.exists());
+        assert!(!dir.join("pane.lz4").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scrollback_path_rejects_anything_but_a_plain_name() {
+        for bad in [
+            "../session.toml",
+            "a/b.lz4",
+            "/etc/passwd",
+            ".hidden",
+            "",
+            "..",
+        ] {
+            assert_eq!(SavedSession::scrollback_path(bad), None, "{bad:?}");
+        }
+        if let Some(path) = SavedSession::scrollback_path("123-4.lz4") {
+            assert!(path.ends_with("scrollback/123-4.lz4"));
+        }
     }
 
     #[test]

@@ -4,10 +4,10 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, OnResize, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Row};
@@ -25,7 +25,7 @@ use crate::config::{ColorPalette, ColorScheme, Config};
 use crate::scrollback::{
     CHUNK_SIZE, CellStyle, ColdScrollback, RgbColor, StoredColor, StoredLine, StyleRun,
 };
-use crate::session::{self, SavedSession, SavedTab};
+use crate::session::{self, PaneScrollback, SavedSession, SavedTab};
 
 const PTY_READ_WRITE_TOKEN: usize = 0;
 const PTY_CHILD_EVENT_TOKEN: usize = 1;
@@ -380,6 +380,8 @@ struct SharedTerminal {
     term: Term<TabEventProxy>,
     cold: ColdScrollback,
     scroll_offset: usize,
+    /// Bumped on every output batch and scrollback clear; lets session saves skip unchanged panes.
+    generation: u64,
 }
 
 pub struct TerminalTab {
@@ -393,6 +395,10 @@ pub struct TerminalTab {
     last_size: (u16, u16, u16, u16),
     exited: Arc<AtomicBool>,
     is_active_visible: Arc<AtomicBool>,
+    /// This pane's file in `SavedSession::scrollback_dir`.
+    scrollback_file: String,
+    /// `SharedTerminal::generation` last written to `scrollback_file` (`u64::MAX`: never).
+    saved_generation: Arc<AtomicU64>,
     _io_thread: Option<JoinHandle<()>>,
 }
 
@@ -419,12 +425,13 @@ impl TerminalTab {
             wakeup,
             color_scheme,
             None,
-            Vec::new(),
+            None,
             None,
         )
     }
 
-    /// Spawns a PTY shell session with optional restored working directory, history, and startup command.
+    /// Spawns a PTY shell session with optional restored working directory, saved scrollback file,
+    /// and startup command.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_session(
         id: u64,
@@ -436,7 +443,7 @@ impl TerminalTab {
         wakeup: WakeupCallback,
         color_scheme: Arc<AtomicU8>,
         working_dir: Option<PathBuf>,
-        restored_lines: Vec<String>,
+        restored_scrollback: Option<String>,
         startup_cmd: Option<String>,
     ) -> io::Result<Self> {
         let cols = cols.max(2);
@@ -519,17 +526,20 @@ impl TerminalTab {
         let master_fd = pty.file().as_raw_fd();
 
         let mut cold = ColdScrollback::new()?;
-        for line_text in restored_lines {
-            let line = StoredLine {
-                runs: vec![StyleRun {
-                    byte_len: line_text.len() as u32,
-                    style: CellStyle::default(),
-                }],
-                text: line_text,
-                wrapped: false,
-            };
-            let _ = cold.push_line(line);
+        let restored_path = restored_scrollback
+            .as_deref()
+            .and_then(SavedSession::scrollback_path);
+        if let Some(path) = &restored_path
+            && let Err(err) = cold.load_saved(path)
+        {
+            log::warn!("Failed to restore scrollback {}: {err}", path.display());
         }
+        // A restored pane keeps its file: if the next write fails, the old content stays on disk
+        // instead of being pruned as unreferenced.
+        let scrollback_file = match (restored_scrollback, restored_path) {
+            (Some(name), Some(_)) => name,
+            _ => new_scrollback_file_name(id),
+        };
 
         let poller = Arc::new(Poller::new()?);
         let (pty_tx, pty_rx) = mpsc::channel();
@@ -569,6 +579,7 @@ impl TerminalTab {
             term,
             cold,
             scroll_offset: 0,
+            generation: 0,
         }));
 
         let thread_shared = Arc::clone(&shared);
@@ -602,6 +613,8 @@ impl TerminalTab {
             last_size: (cols, rows, cell_w, cell_h),
             exited,
             is_active_visible,
+            scrollback_file,
+            saved_generation: Arc::new(AtomicU64::new(u64::MAX)),
             _io_thread: Some(io_thread),
         })
     }
@@ -636,6 +649,7 @@ impl TerminalTab {
             .term
             .resize(TabDimensions::new(cols as usize, rows as usize));
         clamp_scroll_offset(&mut state);
+        state.generation = state.generation.wrapping_add(1);
     }
 
     pub fn scroll_lines(&mut self, delta: i32) {
@@ -693,6 +707,13 @@ impl TerminalTab {
         state.cold.clear();
         state.term.grid_mut().clear_history();
         state.scroll_offset = 0;
+        state.generation = state.generation.wrapping_add(1);
+        drop(state);
+        // Otherwise the alt-screen shortcut in `export_saved_tab` keeps the pre-clear file, and
+        // cleared (possibly secret) history comes back after a restart.
+        if let Some(path) = SavedSession::scrollback_path(&self.scrollback_file) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     pub fn has_selection(&self) -> bool {
@@ -750,8 +771,9 @@ impl TerminalTab {
         snap
     }
 
-    /// Exports this tab's title, CWD, active SSH command (if any), and recent scrollback lines.
-    pub fn export_saved_tab(&mut self, max_lines: usize) -> SavedTab {
+    /// The pane's session entry, plus a scrollback snapshot unless its file already holds the
+    /// current content.
+    pub fn export_saved_tab(&mut self) -> (SavedTab, Option<PaneScrollback>) {
         let title = self.title();
         #[cfg(target_os = "macos")]
         let (cwd, ssh_command) = if !self.exited() {
@@ -765,18 +787,45 @@ impl TerminalTab {
         #[cfg(not(target_os = "macos"))]
         let (cwd, ssh_command) = (None, None);
 
-        let mut state = self.shared.lock();
-        let scrollback_lines = collect_recent_lines(&mut state, max_lines);
+        let state = self.shared.lock();
+        let generation = state.generation;
+        // The alt screen (vim, less, tmux) hides the primary grid and its hot history, so keep the
+        // last primary-screen save rather than overwrite it with the full-screen app's frame.
+        let alt_screen = state.term.mode().contains(TermMode::ALT_SCREEN);
+        let on_disk = (alt_screen || self.saved_generation.load(Ordering::Acquire) == generation)
+            && SavedSession::scrollback_path(&self.scrollback_file).is_some_and(|p| p.exists());
+        let pane = if on_disk {
+            None
+        } else {
+            let newer = if alt_screen {
+                Vec::new()
+            } else {
+                hot_lines(&state.term)
+            };
+            match state.cold.snapshot(newer) {
+                Ok(snapshot) => Some(PaneScrollback {
+                    file: self.scrollback_file.clone(),
+                    generation,
+                    written: Arc::clone(&self.saved_generation),
+                    snapshot,
+                }),
+                Err(err) => {
+                    log::warn!("Failed to snapshot scrollback: {err}");
+                    None
+                }
+            }
+        };
         drop(state);
 
-        SavedTab {
+        let saved = SavedTab {
             title,
             cwd,
             ssh_command,
-            scrollback_lines,
+            scrollback_file: Some(self.scrollback_file.clone()),
             right_pane: None,
             right_focused: false,
-        }
+        };
+        (saved, pane)
     }
 }
 
@@ -1025,7 +1074,7 @@ impl TabManager {
             wakeup,
             Arc::clone(&self.color_scheme),
             cwd,
-            Vec::new(),
+            None,
             None,
         )?;
         if let Some(slot) = self.tabs.get_mut(self.active) {
@@ -1139,8 +1188,15 @@ impl TabManager {
         self.tabs.is_empty()
     }
 
-    pub fn export_session(&mut self) -> SavedSession {
+    /// The session plus snapshots of every pane whose scrollback changed since it was last saved.
+    pub fn export_session(&mut self) -> (SavedSession, Vec<PaneScrollback>) {
         let mut tabs = Vec::new();
+        let mut panes = Vec::new();
+        let mut export = |tab: &mut TerminalTab| {
+            let (saved, pane) = tab.export_saved_tab();
+            panes.extend(pane);
+            saved
+        };
         let mut active_tab = 0usize;
         let mut exported_idx = 0usize;
 
@@ -1149,17 +1205,17 @@ impl TabManager {
             let right_alive = slot.right.as_ref().is_some_and(|r| !r.exited());
             let saved = match (left_alive, right_alive) {
                 (false, false) => continue,
-                (true, false) => slot.left.export_saved_tab(500),
+                (true, false) => export(&mut slot.left),
                 (false, true) => {
                     let Some(right) = slot.right.as_mut() else {
                         continue;
                     };
-                    right.export_saved_tab(500)
+                    export(right)
                 }
                 (true, true) => {
-                    let mut left_saved = slot.left.export_saved_tab(500);
+                    let mut left_saved = export(&mut slot.left);
                     if let Some(right) = slot.right.as_mut() {
-                        left_saved.right_pane = Some(Box::new(right.export_saved_tab(500)));
+                        left_saved.right_pane = Some(Box::new(export(right)));
                         left_saved.right_focused = slot.focused_side() == PaneSide::Right;
                     }
                     left_saved
@@ -1172,7 +1228,7 @@ impl TabManager {
             exported_idx = exported_idx.saturating_add(1);
         }
 
-        SavedSession { active_tab, tabs }
+        (SavedSession { active_tab, tabs }, panes)
     }
 
     fn spawn_from_saved(
@@ -1202,7 +1258,7 @@ impl TabManager {
             wakeup,
             Arc::clone(&self.color_scheme),
             saved.cwd,
-            saved.scrollback_lines,
+            saved.scrollback_file,
             startup_cmd,
         )
     }
@@ -1353,35 +1409,27 @@ fn build_snapshot(state: &mut SharedTerminal, title: String, exited: bool) -> Te
     }
 }
 
-fn collect_recent_lines(state: &mut SharedTerminal, max_lines: usize) -> Vec<String> {
-    if max_lines == 0 {
-        return Vec::new();
-    }
-    let SharedTerminal { term, cold, .. } = state;
-    let cold_len = cold.total_lines();
-    let hot_len = term.grid().history_size();
-    let screen_rows = term.screen_lines();
-    let total = cold_len.saturating_add(hot_len).saturating_add(screen_rows);
-    let start = total.saturating_sub(max_lines);
-
-    let mut lines = Vec::with_capacity(total.saturating_sub(start));
-    for idx in start..total {
-        let text = if idx < cold_len {
-            cold.get_line(idx)
-                .map(|l| l.text.clone())
-                .unwrap_or_default()
-        } else {
-            let rel = idx - cold_len;
-            let line_idx = Line(rel as i32 - hot_len as i32);
-            row_to_stored_line(&term.grid()[line_idx], term.colors()).text
-        };
-        lines.push(text);
-    }
-
-    while lines.last().is_some_and(String::is_empty) {
+/// Hot history and screen rows, oldest first, without trailing blank rows.
+fn hot_lines(term: &Term<TabEventProxy>) -> Vec<StoredLine> {
+    let grid = term.grid();
+    let history = grid.history_size() as i32;
+    let rows = term.screen_lines() as i32;
+    let mut lines: Vec<StoredLine> = (-history..rows)
+        .map(|line| row_to_stored_line(&grid[Line(line)], term.colors()))
+        .collect();
+    while lines.last().is_some_and(|line| line.text.is_empty()) {
         lines.pop();
     }
     lines
+}
+
+/// Unique across runs (spawn time) and within one (tab id), so a new pane never overwrites the
+/// file a saved session still names.
+fn new_scrollback_file_name(id: u64) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{nanos:x}-{id}.lz4")
 }
 
 fn build_clean_shell_env(
@@ -1562,6 +1610,7 @@ fn run_pty_loop(
             {
                 let mut state = shared.lock();
                 parser.stop_sync(&mut state.term);
+                state.generation = state.generation.wrapping_add(1);
                 harvest_cold_scrollback(&mut state, hot_limit);
             }
             notify_repaint(&wakeup, &is_active_visible);
@@ -1648,6 +1697,7 @@ fn drain_pty_read(
                 };
                 {
                     let mut state = shared.lock();
+                    state.generation = state.generation.wrapping_add(1);
                     let prev_hist = state.term.grid().history_size();
                     parser.advance(&mut state.term, chunk);
                     let new_hist = state.term.grid().history_size();
@@ -1862,6 +1912,7 @@ mod tests {
             term,
             cold,
             scroll_offset: 0,
+            generation: 0,
         };
 
         let mut parser: Processor = Processor::new();
