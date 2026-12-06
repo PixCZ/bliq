@@ -197,13 +197,21 @@ jobs:
           security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$SIGNING_CERT_PASSWORD" -T /usr/bin/codesign
           rm "$RUNNER_TEMP/cert.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          # By SHA-1: a lookup by name only matches trusted identities, and nothing trusts a
+          # self-signed certificate (CSSMERR_TP_NOT_TRUSTED), which codesign accepts all the same.
+          identity=$(security find-identity -p codesigning "$kc" | awk '/"bliq Dev"/ { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "::error::No \"bliq Dev\" identity in SIGNING_CERT_P12."
+            exit 1
+          fi
 
           bottle=$(echo out/*.bottle*.tar.gz)
           dir="$RUNNER_TEMP/bottle"
           mkdir "$dir"
           tar -xzf "$bottle" -C "$dir"
           app=$(echo "$dir"/bliq/*/bliq.app)
-          codesign --force --deep --keychain "$kc" --sign "bliq Dev" "$app"
+          codesign --force --deep --keychain "$kc" --sign "$identity" "$app"
           security delete-keychain "$kc"
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -d -r- "$app" 2>&1 | grep 'designated => identifier "dev.bliq.terminal" and certificate leaf = H"'
