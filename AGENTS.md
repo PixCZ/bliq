@@ -46,6 +46,7 @@ Core invariants:
 | `src/ipc.rs`                  | Unix domain socket IPC server and client                                    |
 | `scripts/check.sh`            | Verification gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`) |
 | `scripts/bundle-app.sh`       | Builds signed `bliq.app` bundle + `.icns` icon and optional `/Applications` |
+| `scripts/create-dev-cert.sh`  | One-time self-signed code signing certificate for release bottles           |
 | `packaging/homebrew/bliq.rb`  | Source-build Homebrew formula (`bliq.app`, `bin/bliq`, `brew services`)     |
 | `.github/workflows/`          | CI (`check.sh` + release build) and release (GitHub Release + SBOM)         |
 | `.claude/rules/code-style.md` | Style, lint policy, UI paint-path, and file-layout conventions              |
@@ -101,7 +102,10 @@ Follow Ponytail minimalism and `storytold/artcraft` discipline:
      (the formula's source of truth; edit it, never the tap directly), uploads it to the release,
      and pushes the formula with `url`, `sha256` and the `bottle do` block to `PixCZ/homebrew-tap`.
      That needs the `TAP_TOKEN` secret (fine-grained token, Contents read/write on
-     `PixCZ/homebrew-tap` only). Re-run for an existing tag with
+     `PixCZ/homebrew-tap` only). Before uploading, it re-signs `bliq.app` in the bottle with the
+     self-signed "bliq Dev" certificate (secrets `SIGNING_CERT_P12` + `SIGNING_CERT_PASSWORD`,
+     created once by `scripts/create-dev-cert.sh`; never replace it, a new certificate resets
+     users' macOS privacy permissions). Re-run for an existing tag with
      `gh workflow run release.yml --repo PixCZ/bliq -f tag=vX.Y.Z`.
   5. The SBOM and the bottle get GitHub build provenance attestations; verify a downloaded file
      with `gh attestation verify <file> -R PixCZ/bliq`.

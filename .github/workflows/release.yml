@@ -5,9 +5,10 @@
 #   GitHub's own alerts read) also lists crates of other platforms.
 # - `bottle`: builds the Apple Silicon Homebrew bottle from the tag's tarball with the formula from
 #   `packaging/homebrew/bliq.rb`, reinstalls from that bottle and checks the app signature. No secrets.
-# - `publish`: uploads the bottle to the release and pushes the formula (url, sha256, bottle block)
-#   to PixCZ/homebrew-tap. Holds the TAP_TOKEN secret and runs no cargo, so build scripts and proc
-#   macros of dependencies never run where the token is.
+# - `publish`: re-signs the app in the bottle with the self-signed release certificate, uploads the
+#   bottle to the release and pushes the formula (url, sha256, bottle block) to PixCZ/homebrew-tap.
+#   Holds the TAP_TOKEN and SIGNING_CERT_* secrets and runs no cargo, so build scripts and proc
+#   macros of dependencies never run where they are.
 # - Build provenance: the SBOM and the bottle get a GitHub-signed attestation (SLSA, via Sigstore)
 #   naming this workflow and commit. Check a downloaded file with
 #   `gh attestation verify <bottle or SBOM file> -R PixCZ/bliq`.
@@ -173,6 +174,46 @@ jobs:
         with:
           name: bottle
           path: out
+
+      # Re-signs bliq.app inside the bottle with the self-signed "bliq Dev" certificate
+      # (`scripts/create-dev-cert.sh`), so macOS privacy permissions survive upgrades. Here, not in
+      # `bottle`: this job runs no cargo, so build scripts of dependencies never see the key. The
+      # bottle is `:any_skip_relocation`: Homebrew pours its files unchanged, keeping the signature.
+      - name: Sign app in the bottle
+        env:
+          SIGNING_CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          if [ -z "$SIGNING_CERT_P12" ] || [ -z "$SIGNING_CERT_PASSWORD" ]; then
+            echo "::error::Secret SIGNING_CERT_P12 or SIGNING_CERT_PASSWORD is missing; nothing was published."
+            exit 1
+          fi
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kc_pass=$(openssl rand -hex 24)
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings -lut 900 "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          echo "$SIGNING_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$SIGNING_CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$kc" >/dev/null
+
+          bottle=$(echo out/*.bottle*.tar.gz)
+          dir="$RUNNER_TEMP/bottle"
+          mkdir "$dir"
+          tar -xzf "$bottle" -C "$dir"
+          app=$(echo "$dir"/bliq/*/bliq.app)
+          codesign --force --deep --keychain "$kc" --sign "bliq Dev" "$app"
+          security delete-keychain "$kc"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -d -r- "$app" 2>&1 | grep 'designated => identifier "dev.bliq.terminal" and certificate leaf = H"'
+
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "$bottle" -C "$dir" bliq
+          sha=$(shasum -a 256 "$bottle" | cut -d' ' -f1)
+          json=$(echo out/*.bottle.json)
+          jq --arg sha "$sha" '(.[].bottle.tags[].sha256) = $sha' "$json" > "$json.new"
+          mv "$json.new" "$json"
+          jq -r '.[].bottle.tags[] | "\(.filename) \(.sha256)"' "$json"
 
       - name: Upload bottle to the release
         run: gh release upload "$TAG" out/*.bottle*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
