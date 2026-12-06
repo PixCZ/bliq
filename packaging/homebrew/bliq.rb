@@ -29,7 +29,7 @@ class Bliq < Formula
 
   def caveats
     <<~EOS
-      To add bliq to /Applications and Spotlight (preserved across `brew upgrade`):
+      To add bliq to /Applications and Spotlight (bliq repoints the alias after `brew upgrade`):
         osascript -e 'tell application "Finder" to make alias file to POSIX file "#{opt_prefix}/bliq.app" at POSIX file "/Applications"'
 
       To start bliq hidden in the background automatically at login:

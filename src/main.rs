@@ -55,6 +55,8 @@ fn main() -> ExitCode {
 
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let config = Config::load();
+    #[cfg(target_os = "macos")]
+    bliq::macos::repair_applications_alias();
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "macos")]

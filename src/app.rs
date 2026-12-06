@@ -1763,8 +1763,10 @@ impl QuakeApp {
             bg_rgb[2] * f64::from(alpha),
             f64::from(alpha),
         ];
-        if let Err(err) = gpu.render(clear, &self.instances) {
-            log::warn!("wgpu render skipped: {err:?}");
+        match gpu.render(clear, &self.instances) {
+            // Hidden or fully covered window: nothing to present, the next redraw catches up.
+            Ok(()) | Err(wgpu::SurfaceStatus::Occluded) => {}
+            Err(err) => log::warn!("wgpu render skipped: {err:?}"),
         }
         if gpu.atlas_was_full() {
             if !self.atlas_retry_done {
@@ -2435,6 +2437,8 @@ fn create_tray_icon() -> Option<TrayIcon> {
             &tray_quit,
         ])
         .ok()?;
+    #[cfg(target_os = "macos")]
+    macos::set_menu_symbols(&tray_menu);
 
     TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))

@@ -6,18 +6,22 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{
-    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    sel,
 };
 use objc2_app_kit::{
-    NSApp, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSEvent,
-    NSFloatingWindowLevel, NSFont, NSFontManager, NSFontPanel, NSFontTraitMask,
-    NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel,
+    NSApp, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBitmapImageRep,
+    NSDeviceRGBColorSpace, NSEvent, NSFloatingWindowLevel, NSFont, NSFontManager, NSFontPanel,
+    NSFontTraitMask, NSFontWeightRegular, NSGraphicsContext, NSImage, NSImageSymbolConfiguration,
+    NSMenu, NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel,
     NSRunningApplication, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
     NSWindowStyleMask, NSWorkspace,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSArray, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLBookmarkCreationOptions, NSURLPathKey,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::menu::ContextMenu;
 
@@ -28,6 +32,38 @@ const FRAME_EPSILON: f64 = 0.5;
 const IPC_DEBOUNCE_WINDOW: Duration = Duration::from_millis(450);
 /// Share of the screen's visible area used the first time window mode opens.
 const WINDOWED_SIZE_RATIO: f64 = 0.7;
+/// SF Symbol shown before a menu item, keyed by its title (relabelled items have one per label).
+const MENU_SYMBOLS: &[(&str, &str)] = &[
+    ("Copy", "doc.on.doc"),
+    ("Paste", "doc.on.clipboard"),
+    ("Paste Selection", "text.insert"),
+    ("Clear Scrollback", "eraser"),
+    ("New Tab", "plus.square.on.square"),
+    ("Split Pane", "rectangle.split.2x1"),
+    ("Close Pane", "xmark.rectangle"),
+    ("Close Tab", "xmark.square"),
+    ("Increase Font Size", "plus.magnifyingglass"),
+    ("Decrease Font Size", "minus.magnifyingglass"),
+    ("Reset Font Size", "1.magnifyingglass"),
+    ("Show as Window", "macwindow"),
+    ("Show as Drop-Down", "rectangle.tophalf.inset.filled"),
+    ("Settings…", "gearshape"),
+    ("Toggle Terminal", "terminal"),
+    ("Quit bliq", "power"),
+];
+/// `NSMenuItemImageVisibilityVisible` (`NSInteger`, macOS 27+).
+const MENU_ITEM_IMAGE_VISIBILITY_VISIBLE: isize = 1;
+/// Point size used when baking SF Symbols for menu items; AppKit ignores `symbolConfiguration`
+/// on bare SF Symbol `NSImage`s inside `NSMenu` and draws them at the small menu font size.
+const MENU_ICON_POINT_SIZE: f64 = 17.0;
+/// Fixed icon canvas width so every menu item's title starts at the exact same horizontal offset.
+const MENU_ICON_WIDTH: f64 = 22.0;
+/// Tallest menu icon height that fits macOS's natural menu row height without stretching it.
+const MENU_ICON_HEIGHT: f64 = 18.0;
+/// Backing scale factor used when baking template bitmaps so icons stay crisp on Retina.
+const MENU_ICON_RETINA_SCALE: f64 = 2.0;
+/// Finder alias the Homebrew caveat (`packaging/homebrew/bliq.rb`) tells users to create.
+const APPLICATIONS_ALIAS: &str = "/Applications/bliq";
 
 /// Origin of a Quake window toggle request used to deduplicate dual F12 triggers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +76,7 @@ pub enum ToggleSource {
 thread_local! {
     static QUAKE_WINDOW: OnceCell<MacQuakeWindow> = const { OnceCell::new() };
     static FONT_PANEL_TARGET: OnceCell<Retained<FontPanelTarget>> = const { OnceCell::new() };
+    static MENU_ICONS: OnceCell<Vec<(&'static str, Retained<NSImage>)>> = const { OnceCell::new() };
 }
 
 type FontChangeCallback = Box<dyn Fn(String, f32)>;
@@ -130,11 +167,120 @@ pub fn init_from_window(window: &impl HasWindowHandle, height_ratio: f32) -> boo
     QUAKE_WINDOW.with(|slot| slot.set(win).is_ok())
 }
 
+/// Bakes `symbol` centered inside a uniform `MENU_ICON_WIDTH`×`MENU_ICON_HEIGHT` 2x Retina
+/// template `NSImage` so `NSMenu` honors the larger size and aligns every title vertically.
+fn render_menu_symbol(symbol: &str) -> Option<Retained<NSImage>> {
+    let raw = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(symbol),
+        None,
+    )?;
+    // SAFETY: `NSFontWeightRegular` is an immutable AppKit constant initialized before `main`.
+    let weight = unsafe { NSFontWeightRegular };
+    let config =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(MENU_ICON_POINT_SIZE, weight);
+    let styled = raw.imageWithSymbolConfiguration(&config).unwrap_or(raw);
+    let src = styled.size();
+    if src.width <= 0.0 || src.height <= 0.0 {
+        return Some(styled);
+    }
+
+    let canvas = NSSize::new(MENU_ICON_WIDTH, MENU_ICON_HEIGHT);
+    let fit = (MENU_ICON_WIDTH / src.width)
+        .min(MENU_ICON_HEIGHT / src.height)
+        .min(1.0);
+    let snap = |v: f64| (v * MENU_ICON_RETINA_SCALE).round() / MENU_ICON_RETINA_SCALE;
+    let draw_w = snap(src.width * fit);
+    let draw_h = snap(src.height * fit);
+    let dst = NSRect::new(
+        NSPoint::new(
+            snap((MENU_ICON_WIDTH - draw_w) * 0.5),
+            snap((MENU_ICON_HEIGHT - draw_h) * 0.5),
+        ),
+        NSSize::new(draw_w, draw_h),
+    );
+
+    let px_w = (MENU_ICON_WIDTH * MENU_ICON_RETINA_SCALE) as isize;
+    let px_h = (MENU_ICON_HEIGHT * MENU_ICON_RETINA_SCALE) as isize;
+    // SAFETY: `NSDeviceRGBColorSpace` is an immutable AppKit constant initialized before `main`.
+    let color_space = unsafe { NSDeviceRGBColorSpace };
+    // SAFETY: Null `planes` tells AppKit to allocate and own the RGBA8 bitmap backing store.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            px_w,
+            px_h,
+            8,
+            4,
+            true,
+            false,
+            color_space,
+            0,
+            0,
+        )
+    }?;
+    rep.setSize(canvas);
+    let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&ctx));
+    styled.drawInRect(dst);
+    NSGraphicsContext::restoreGraphicsState_class();
+
+    let baked = NSImage::initWithSize(NSImage::alloc(), canvas);
+    baked.addRepresentation(&rep);
+    baked.setTemplate(true);
+    Some(baked)
+}
+
+/// Sets the `MENU_SYMBOLS` icon of every item in `menu` from its current title. `muda` only
+/// offers bitmap icons or legacy `imageNamed:` ones; baked template SF Symbols follow dark mode
+/// and highlight. On macOS 27+, `preferredImageVisibility` must be set to `Visible` or AppKit
+/// hides item images by default.
+pub fn set_menu_symbols(menu: &tray_icon::menu::Menu) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: `ns_menu` returns the `NSMenu` owned by `menu`, which outlives this call; it is
+    // only touched here on the AppKit main thread.
+    let Some(ns_menu) = (unsafe { menu.ns_menu().cast::<NSMenu>().as_ref() }) else {
+        return;
+    };
+    MENU_ICONS.with(|slot| {
+        let icons = slot.get_or_init(|| {
+            MENU_SYMBOLS
+                .iter()
+                .filter_map(|&(label, symbol)| Some((label, render_menu_symbol(symbol)?)))
+                .collect()
+        });
+        for item in ns_menu.itemArray().iter() {
+            let title = item.title().to_string();
+            let image = icons
+                .iter()
+                .find(|(label, _)| *label == title)
+                .map(|(_, image)| image.as_ref());
+            item.setImage(image);
+            if image.is_some() && item.respondsToSelector(sel!(setPreferredImageVisibility:)) {
+                // SAFETY: `respondsToSelector:` confirmed macOS 27+'s
+                // `setPreferredImageVisibility:` setter on this `NSMenuItem`;
+                // `NSMenuItemImageVisibility` is `NSInteger` (`isize`), and this executes on the
+                // AppKit main thread.
+                unsafe {
+                    let _: () = msg_send![
+                        &*item,
+                        setPreferredImageVisibility: MENU_ITEM_IMAGE_VISIBILITY_VISIBLE
+                    ];
+                }
+            }
+        }
+    });
+}
+
 /// Shows a native macOS context menu anchored at the current cursor position over our `NSView`.
 pub fn show_context_menu(menu: &tray_icon::menu::Menu) {
     if MainThreadMarker::new().is_none() {
         return;
     }
+    set_menu_symbols(menu);
     QUAKE_WINDOW.with(|slot| {
         if let Some(win) = slot.get() {
             // SAFETY: `win.ns_view_ptr` points to the live AppKit `NSView` owned by the
@@ -1126,6 +1272,77 @@ pub fn install_quick_action(exe_path: &Path) -> std::io::Result<PathBuf> {
     Ok(workflow_dir)
 }
 
+/// Repoints the `/Applications/bliq` Finder alias at the running bundle after a `brew upgrade`.
+/// Finder resolves the `opt` symlink into `Cellar/bliq/<version>/bliq.app` when it makes the
+/// alias, so each upgrade leaves it on a removed version (blank icon, nothing to launch). Never
+/// creates an alias and leaves one alone unless it names another version of this same install.
+pub fn repair_applications_alias() {
+    let Some(bundle) = running_bundle() else {
+        return;
+    };
+    objc2::rc::autoreleasepool(
+        |_| match repair_alias(Path::new(APPLICATIONS_ALIAS), &bundle) {
+            Ok(true) => log::info!("Repointed {APPLICATIONS_ALIAS} at {}", bundle.display()),
+            Ok(false) => {}
+            Err(err) => log::warn!("Failed to repoint {APPLICATIONS_ALIAS}: {err}"),
+        },
+    );
+}
+
+/// `.../bliq.app` for an executable at `.../bliq.app/Contents/MacOS/bliq`, symlinks resolved like
+/// the paths Finder stores in aliases.
+fn running_bundle() -> Option<PathBuf> {
+    let exe = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let bundle = exe.parent()?.parent()?.parent()?;
+    (bundle.extension()? == "app").then(|| bundle.to_path_buf())
+}
+
+/// Rewrites the alias when it targets a sibling version directory of `bundle`; `Ok(true)` if it did.
+fn repair_alias(alias: &Path, bundle: &Path) -> Result<bool, String> {
+    let Some(target) = alias_target(alias) else {
+        return Ok(false);
+    };
+    let same_install = target.parent().and_then(Path::parent).is_some()
+        && target.parent().and_then(Path::parent) == bundle.parent().and_then(Path::parent);
+    if target == bundle || target.file_name() != bundle.file_name() || !same_install {
+        return Ok(false);
+    }
+    write_alias(alias, bundle)?;
+    Ok(true)
+}
+
+/// Path stored in a Finder alias file, read without resolving it (the target may be gone). `None`
+/// if the file is missing or not an alias.
+fn alias_target(alias: &Path) -> Option<PathBuf> {
+    let url = file_url(alias)?;
+    let data = NSURL::bookmarkDataWithContentsOfURL_error(&url).ok()?;
+    // SAFETY: `NSURLPathKey` is an immutable Foundation constant initialized before `main`.
+    let path_key = unsafe { NSURLPathKey };
+    let values =
+        NSURL::resourceValuesForKeys_fromBookmarkData(&NSArray::from_slice(&[path_key]), &data)?;
+    let path = values.objectForKey(path_key)?.downcast::<NSString>().ok()?;
+    Some(PathBuf::from(path.to_string()))
+}
+
+fn write_alias(alias: &Path, target: &Path) -> Result<(), String> {
+    let (Some(alias_url), Some(target_url)) = (file_url(alias), file_url(target)) else {
+        return Err("path is not valid UTF-8".to_owned());
+    };
+    let data = target_url
+        .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+            NSURLBookmarkCreationOptions::SuitableForBookmarkFile,
+            None,
+            None,
+        )
+        .map_err(|err| err.localizedDescription().to_string())?;
+    NSURL::writeBookmarkData_toURL_options_error(&data, &alias_url, 0)
+        .map_err(|err| err.localizedDescription().to_string())
+}
+
+fn file_url(path: &Path) -> Option<Retained<NSURL>> {
+    Some(NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?)))
+}
+
 /// Opens macOS System Settings directly on Keyboard Shortcuts.
 pub fn open_keyboard_shortcuts_settings() {
     let _ = std::process::Command::new("/usr/bin/open")
@@ -1261,6 +1478,53 @@ fn xml_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_symbols_resolve_to_system_images() {
+        for &(label, symbol) in MENU_SYMBOLS {
+            let image = render_menu_symbol(symbol)
+                .unwrap_or_else(|| panic!("missing SF Symbol '{symbol}' for '{label}'"));
+            assert!(
+                image.isTemplate(),
+                "baked icon for '{label}' must stay a template image"
+            );
+            assert_eq!(
+                image.size(),
+                NSSize::new(MENU_ICON_WIDTH, MENU_ICON_HEIGHT),
+                "unexpected menu icon canvas size for '{label}'"
+            );
+        }
+    }
+
+    #[test]
+    fn applications_alias_follows_only_a_new_version_of_the_same_install() {
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = tmp.join(format!("bliq-alias-test-{}", std::process::id()));
+        let old = root.join("Cellar/bliq/0.1.0/bliq.app");
+        let new = root.join("Cellar/bliq/0.1.1/bliq.app");
+        let dev = root.join("target/release/bliq.app");
+        for dir in [&old, &new, &dev] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let alias = root.join("bliq");
+
+        write_alias(&alias, &old).unwrap();
+        // What `brew upgrade` + cleanup leaves behind: the alias names a removed version.
+        std::fs::remove_dir_all(&old).unwrap();
+        assert_eq!(alias_target(&alias), Some(old.clone()));
+
+        assert_eq!(
+            repair_alias(&alias, &dev),
+            Ok(false),
+            "a dev build must not take the alias"
+        );
+        assert_eq!(repair_alias(&alias, &new), Ok(true));
+        assert_eq!(alias_target(&alias), Some(new.clone()));
+        assert_eq!(repair_alias(&alias, &new), Ok(false), "already current");
+        assert_eq!(repair_alias(&root.join("missing"), &new), Ok(false));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn quick_action_xml_escapes_path_properly() {

@@ -29,7 +29,7 @@ env_logger = { version = "0.11", default-features = false }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString", "NSURL"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSResponder",
@@ -45,6 +45,15 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSFontManager",
     "NSFontPanel",
     "NSPanel",
+    "NSMenu",
+    "NSMenuItem",
+    "NSImage",
+    "NSBitmapImageRep",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImageRep",
+    "objc2-core-foundation",
 ] }
 
 [profile.release]

@@ -16,7 +16,8 @@ On Apple Silicon, Homebrew installs a prebuilt bottle (a few MB, no Rust toolcha
 
 Optional post-install steps:
 
-- Add `bliq.app` to `/Applications` and Spotlight (Finder alias preserved across `brew upgrade`):
+- Add `bliq.app` to `/Applications` and Spotlight (after a `brew upgrade`, bliq repoints this Finder
+  alias at the new version when it starts):
   ```sh
   osascript -e 'tell application "Finder" to make alias file to POSIX file "'"$(brew --prefix bliq)"'/bliq.app" at POSIX file "/Applications"'
   ```
