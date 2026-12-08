@@ -371,6 +371,10 @@ impl GpuState {
         write_uniforms(&self.queue, &self.uniform_buf, width, height);
     }
 
+    pub fn reconfigure(&self) {
+        self.surface.configure(&self.device, &self.config);
+    }
+
     pub fn set_font(&mut self, font_family: &str, font_size_pt: f32) {
         self.atlas
             .set_font(font_family, font_size_pt, self.scale_factor);

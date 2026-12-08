@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, OnResize, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Row};
@@ -34,6 +34,8 @@ const MAX_READ_BATCH: usize = 64 * 1024;
 const HARVEST_HEADROOM: usize = 20_000;
 const EIO_ERRNO: i32 = 5;
 const CLEAN_DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+pub const NEAR_BOTTOM_SNAP_LINES: usize = 5;
+const NEAR_BOTTOM_SNAP_GRACE: Duration = Duration::from_millis(500);
 
 const fn rgb_from_triple([r, g, b]: [u8; 3]) -> RgbColor {
     RgbColor { r, g, b }
@@ -380,6 +382,7 @@ struct SharedTerminal {
     term: Term<TabEventProxy>,
     cold: ColdScrollback,
     scroll_offset: usize,
+    last_scroll_up_at: Option<Instant>,
     /// Bumped on every output batch and scrollback clear; lets session saves skip unchanged panes.
     generation: u64,
 }
@@ -579,6 +582,7 @@ impl TerminalTab {
             term,
             cold,
             scroll_offset: 0,
+            last_scroll_up_at: None,
             generation: 0,
         }));
 
@@ -656,6 +660,7 @@ impl TerminalTab {
         let mut state = self.shared.lock();
         if state.term.mode().contains(TermMode::ALT_SCREEN) {
             state.scroll_offset = 0;
+            state.last_scroll_up_at = None;
             return;
         }
 
@@ -672,6 +677,11 @@ impl TerminalTab {
         };
 
         if next != state.scroll_offset {
+            if next > state.scroll_offset {
+                state.last_scroll_up_at = Some(Instant::now());
+            } else if next == 0 {
+                state.last_scroll_up_at = None;
+            }
             state.scroll_offset = next;
         }
     }
@@ -680,6 +690,15 @@ impl TerminalTab {
         let mut state = self.shared.lock();
         if state.scroll_offset != 0 {
             state.scroll_offset = 0;
+        }
+        state.last_scroll_up_at = None;
+    }
+
+    pub fn snap_near_bottom_scroll(&mut self) {
+        let mut state = self.shared.lock();
+        if state.scroll_offset > 0 && state.scroll_offset < NEAR_BOTTOM_SNAP_LINES {
+            state.scroll_offset = 0;
+            state.last_scroll_up_at = None;
         }
     }
 
@@ -707,6 +726,7 @@ impl TerminalTab {
         state.cold.clear();
         state.term.grid_mut().clear_history();
         state.scroll_offset = 0;
+        state.last_scroll_up_at = None;
         state.generation = state.generation.wrapping_add(1);
         drop(state);
         // Otherwise the alt-screen shortcut in `export_saved_tab` keeps the pre-clear file, and
@@ -1135,6 +1155,15 @@ impl TabManager {
         self.sync_active_visibility();
     }
 
+    pub fn snap_near_bottom_scroll(&mut self) {
+        for slot in &mut self.tabs {
+            slot.left.snap_near_bottom_scroll();
+            if let Some(right) = &mut slot.right {
+                right.snap_near_bottom_scroll();
+            }
+        }
+    }
+
     pub fn resize_active_panes(
         &mut self,
         left_cols: u16,
@@ -1493,6 +1522,27 @@ fn clamp_scroll_offset(state: &mut SharedTerminal) {
         let max_scroll = state.cold.total_lines() + state.term.grid().history_size();
         state.scroll_offset = state.scroll_offset.min(max_scroll);
     }
+    if state.scroll_offset == 0 {
+        state.last_scroll_up_at = None;
+    }
+}
+
+fn update_scroll_offset_on_output(
+    scroll_offset: usize,
+    added_hist: usize,
+    total_hist: usize,
+    alt_screen: bool,
+    elapsed_since_scroll_up: Option<Duration>,
+) -> usize {
+    if alt_screen || scroll_offset == 0 {
+        return 0;
+    }
+    if scroll_offset < NEAR_BOTTOM_SNAP_LINES
+        && elapsed_since_scroll_up.is_none_or(|d| d >= NEAR_BOTTOM_SNAP_GRACE)
+    {
+        return 0;
+    }
+    scroll_offset.saturating_add(added_hist).min(total_hist)
 }
 
 fn clamp_viewport_point(state: &SharedTerminal, col: usize, row: usize) -> Point {
@@ -1705,17 +1755,18 @@ fn drain_pty_read(
 
                     harvest_cold_scrollback(&mut state, hot_limit);
 
-                    if state.term.mode().contains(TermMode::ALT_SCREEN) {
-                        state.scroll_offset = 0;
-                    } else {
-                        let total_hist =
-                            state.cold.total_lines() + state.term.grid().history_size();
-                        if state.scroll_offset > 0 {
-                            state.scroll_offset = state
-                                .scroll_offset
-                                .saturating_add(added_hist)
-                                .min(total_hist);
-                        }
+                    let alt_screen = state.term.mode().contains(TermMode::ALT_SCREEN);
+                    let total_hist = state.cold.total_lines() + state.term.grid().history_size();
+                    let elapsed = state.last_scroll_up_at.map(|t| t.elapsed());
+                    state.scroll_offset = update_scroll_offset_on_output(
+                        state.scroll_offset,
+                        added_hist,
+                        total_hist,
+                        alt_screen,
+                        elapsed,
+                    );
+                    if state.scroll_offset == 0 {
+                        state.last_scroll_up_at = None;
                     }
                 }
                 did_output = true;
@@ -1912,6 +1963,7 @@ mod tests {
             term,
             cold,
             scroll_offset: 0,
+            last_scroll_up_at: None,
             generation: 0,
         };
 
@@ -2109,6 +2161,44 @@ mod tests {
         assert_eq!(
             block_ranges,
             vec![Some((1, 4)), Some((1, 4)), Some((1, 4)), None]
+        );
+    }
+
+    #[test]
+    fn near_bottom_scroll_snaps_to_bottom_on_output_after_grace() {
+        let long_ago = Some(NEAR_BOTTOM_SNAP_GRACE);
+        let just_now = Some(Duration::from_millis(50));
+
+        assert_eq!(update_scroll_offset_on_output(0, 3, 100, false, None), 0);
+        assert_eq!(
+            update_scroll_offset_on_output(10, 2, 100, true, just_now),
+            0
+        );
+
+        // Within < 5 lines and past the grace window (or without timestamp), new output snaps to 0.
+        assert_eq!(
+            update_scroll_offset_on_output(1, 0, 100, false, long_ago),
+            0
+        );
+        assert_eq!(
+            update_scroll_offset_on_output(NEAR_BOTTOM_SNAP_LINES - 1, 2, 100, false, None),
+            0
+        );
+
+        // During the grace window after an intentional scroll up, keep position so the user can keep scrolling.
+        assert_eq!(
+            update_scroll_offset_on_output(2, 1, 100, false, just_now),
+            3
+        );
+
+        // At >= 5 lines above bottom, stay anchored to the same history lines even long after scrolling.
+        assert_eq!(
+            update_scroll_offset_on_output(NEAR_BOTTOM_SNAP_LINES, 3, 100, false, long_ago),
+            NEAR_BOTTOM_SNAP_LINES + 3
+        );
+        assert_eq!(
+            update_scroll_offset_on_output(98, 5, 100, false, long_ago),
+            100
         );
     }
 }

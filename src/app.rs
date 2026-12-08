@@ -16,7 +16,9 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 use unicode_width::UnicodeWidthChar;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
@@ -97,6 +99,7 @@ enum UiAction {
     NewTab,
     ToggleSettings,
     HideWindow,
+    ScrollToBottom(PaneSide),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -147,6 +150,7 @@ struct PaneRenderTheme {
     scale: f32,
     cell_w: f32,
     cell_h: f32,
+    term_h: f32,
 }
 
 struct HitRect {
@@ -204,6 +208,7 @@ pub struct QuakeApp {
     in_context_menu: bool,
     first_frame_done: bool,
     atlas_retry_done: bool,
+    surface_retry_done: bool,
 }
 
 impl QuakeApp {
@@ -261,6 +266,7 @@ impl QuakeApp {
             in_context_menu: false,
             first_frame_done: false,
             atlas_retry_done: false,
+            surface_retry_done: false,
         }
     }
 
@@ -453,10 +459,16 @@ impl QuakeApp {
     }
 
     fn hide_window(&mut self) {
-        self.save_session_async();
         #[cfg(target_os = "macos")]
         macos::hide();
+        self.on_window_hidden();
+    }
+
+    fn on_window_hidden(&mut self) {
+        self.scroll_accum = 0.0;
         self.tabs.set_window_visible(false);
+        self.tabs.snap_near_bottom_scroll();
+        self.save_session_async();
     }
 
     fn spawn_session_op(&mut self, op: Option<SavedSession>, panes: Vec<PaneScrollback>) {
@@ -539,6 +551,7 @@ impl QuakeApp {
     }
 
     fn spawn_new_tab(&mut self) {
+        self.scroll_accum = 0.0;
         let (cols, rows, cw, ch) = self.last_grid;
         if let Err(err) =
             self.tabs
@@ -550,6 +563,7 @@ impl QuakeApp {
     }
 
     fn split_active_tab(&mut self) {
+        self.scroll_accum = 0.0;
         let (split_cols, rows, cw, ch) = if let Some((layout, _, _, _)) = self.current_layout(true)
         {
             (layout.left.cols, layout.left.rows, layout.cw, layout.ch)
@@ -673,6 +687,7 @@ impl QuakeApp {
             ContextAction::NewTab => self.spawn_new_tab(),
             ContextAction::SplitRight => self.split_active_tab(),
             ContextAction::CloseTab => {
+                self.scroll_accum = 0.0;
                 self.tabs.close_active_pane_or_tab();
                 if self.tabs.is_empty() {
                     self.hide_window();
@@ -844,10 +859,12 @@ impl QuakeApp {
     fn apply_ui_action(&mut self, event_loop: &ActiveEventLoop, action: UiAction) {
         match action {
             UiAction::SelectTab(idx) => {
+                self.scroll_accum = 0.0;
                 self.tabs.select_tab(idx);
                 self.request_redraw();
             }
             UiAction::CloseTab(idx) => {
+                self.scroll_accum = 0.0;
                 self.tabs.close_tab(idx);
                 if self.tabs.is_empty() {
                     self.hide_window();
@@ -858,6 +875,12 @@ impl QuakeApp {
             UiAction::NewTab => self.spawn_new_tab(),
             UiAction::ToggleSettings => self.toggle_settings(event_loop),
             UiAction::HideWindow => self.hide_window(),
+            UiAction::ScrollToBottom(side) => {
+                if let Some(tab) = self.tabs.active_pane_mut(side) {
+                    tab.scroll_to_bottom();
+                    self.request_redraw();
+                }
+            }
         }
     }
 
@@ -879,7 +902,7 @@ impl QuakeApp {
             SettingsAction::OpenKeyboardShortcuts => {
                 #[cfg(target_os = "macos")]
                 macos::hide();
-                self.tabs.set_window_visible(false);
+                self.on_window_hidden();
                 if let Some(sw) = &self.settings_window {
                     sw.set_floating(false);
                 }
@@ -1020,15 +1043,18 @@ impl QuakeApp {
                 KeyAction::SplitRight => self.split_active_tab(),
                 KeyAction::FocusLeftPane => {
                     if self.tabs.focus_pane(PaneSide::Left) {
+                        self.scroll_accum = 0.0;
                         self.request_redraw();
                     }
                 }
                 KeyAction::FocusRightPane => {
                     if self.tabs.focus_pane(PaneSide::Right) {
+                        self.scroll_accum = 0.0;
                         self.request_redraw();
                     }
                 }
                 KeyAction::CloseTab => {
+                    self.scroll_accum = 0.0;
                     self.tabs.close_active_pane_or_tab();
                     if self.tabs.is_empty() {
                         self.hide_window();
@@ -1037,14 +1063,17 @@ impl QuakeApp {
                     }
                 }
                 KeyAction::NextTab => {
+                    self.scroll_accum = 0.0;
                     self.tabs.next_tab();
                     self.request_redraw();
                 }
                 KeyAction::PrevTab => {
+                    self.scroll_accum = 0.0;
                     self.tabs.prev_tab();
                     self.request_redraw();
                 }
                 KeyAction::SelectTab(idx) => {
+                    self.scroll_accum = 0.0;
                     self.tabs.select_tab(idx);
                     self.request_redraw();
                 }
@@ -1111,7 +1140,11 @@ impl QuakeApp {
         Some((layout, metrics.cell_w, metrics.cell_h, scale))
     }
 
-    fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+    fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
+        if !self.is_window_visible() {
+            self.scroll_accum = 0.0;
+            return;
+        }
         let is_split = self.tabs.is_active_split();
         let Some((layout, cell_w, cell_h, _)) = self.current_layout(is_split) else {
             return;
@@ -1127,12 +1160,16 @@ impl QuakeApp {
         let mode = tab.mode();
         let mouse_reporting = mode.intersects(TermMode::MOUSE_MODE) && !mods.shift;
 
-        self.scroll_accum += wheel_steps(delta, cell_h, mouse_reporting);
+        self.scroll_accum += wheel_steps(delta, cell_h);
         let lines = self.scroll_accum.trunc() as i32;
+        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.scroll_accum = 0.0;
+        } else {
+            self.scroll_accum -= lines as f32;
+        }
         if lines == 0 {
             return;
         }
-        self.scroll_accum -= lines as f32;
 
         if mouse_reporting {
             if in_terminal {
@@ -1212,7 +1249,10 @@ impl QuakeApp {
         let mouse_reporting = mode.intersects(TermMode::MOUSE_MODE) && !mods.shift;
 
         if let Some(w) = &self.window {
-            let icon = if !in_terminal || mouse_reporting {
+            let over_ui = self.hit_rects.iter().any(|r| r.contains(x, y));
+            let icon = if in_terminal && over_ui {
+                CursorIcon::Pointer
+            } else if !in_terminal || mouse_reporting {
                 CursorIcon::Default
             } else {
                 CursorIcon::Text
@@ -1307,6 +1347,7 @@ impl QuakeApp {
 
         let hovered = layout.hit_pane(px);
         if state == ElementState::Pressed && in_terminal && self.tabs.focus_pane(hovered.side) {
+            self.scroll_accum = 0.0;
             self.click_streak = 0;
             self.last_click_cell = None;
             self.request_redraw();
@@ -1516,6 +1557,7 @@ impl QuakeApp {
             scale,
             cell_w,
             cell_h,
+            term_h: layout.term_h,
         };
 
         let Some((left_snap, right_snap, focused_side)) =
@@ -1540,7 +1582,7 @@ impl QuakeApp {
         self.hit_rects.clear();
 
         // 1. Terminal pane(s).
-        render_pane(
+        if let Some(pill) = render_pane(
             &mut self.instances,
             gpu,
             &left_snap,
@@ -1548,9 +1590,11 @@ impl QuakeApp {
             focused_side == PaneSide::Left,
             is_split,
             &theme,
-        );
-        if let (Some(rsnap), Some(rrect)) = (right_snap.as_ref(), layout.right) {
-            render_pane(
+        ) {
+            self.hit_rects.push(pill);
+        }
+        if let (Some(rsnap), Some(rrect)) = (right_snap.as_ref(), layout.right)
+            && let Some(pill) = render_pane(
                 &mut self.instances,
                 gpu,
                 rsnap,
@@ -1558,7 +1602,9 @@ impl QuakeApp {
                 focused_side == PaneSide::Right,
                 true,
                 &theme,
-            );
+            )
+        {
+            self.hit_rects.push(pill);
         }
 
         if let Some(divider_x) = layout.divider_x {
@@ -1758,18 +1804,33 @@ impl QuakeApp {
             bg_rgb[2] * f64::from(alpha),
             f64::from(alpha),
         ];
+        let mut needs_redraw = false;
         match gpu.render(clear, &self.instances) {
-            // Hidden or fully covered window: nothing to present, the next redraw catches up.
-            Ok(()) | Err(wgpu::SurfaceStatus::Occluded) => {}
+            Ok(()) => {
+                self.surface_retry_done = false;
+            }
+            // Hidden or not-yet-mapped window (`occlusionState` updates asynchronously after
+            // `makeKeyAndOrderFront`): `WindowEvent::Occluded(false)` triggers the catch-up redraw.
+            Err(wgpu::SurfaceStatus::Occluded) => {}
+            Err(wgpu::SurfaceStatus::Outdated | wgpu::SurfaceStatus::Lost) => {
+                gpu.reconfigure();
+                if !self.surface_retry_done {
+                    self.surface_retry_done = true;
+                    needs_redraw = true;
+                }
+            }
             Err(err) => log::warn!("wgpu render skipped: {err:?}"),
         }
         if gpu.atlas_was_full() {
             if !self.atlas_retry_done {
                 self.atlas_retry_done = true;
-                self.request_redraw();
+                needs_redraw = true;
             }
         } else {
             self.atlas_retry_done = false;
+        }
+        if needs_redraw {
+            self.request_redraw();
         }
     }
 }
@@ -1802,7 +1863,7 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
             UserEvent::Ipc(cmd) => match cmd {
                 IpcCommand::Toggle | IpcCommand::Show | IpcCommand::Hide => {
                     if !self.is_window_visible() {
-                        self.save_session_async();
+                        self.on_window_hidden();
                     } else {
                         self.sync_visibility_and_prune();
                         self.request_redraw();
@@ -1816,7 +1877,7 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
             },
             UserEvent::HotkeyToggle | UserEvent::TrayToggle => {
                 if !self.is_window_visible() {
-                    self.save_session_async();
+                    self.on_window_hidden();
                 } else {
                     self.sync_visibility_and_prune();
                     self.request_redraw();
@@ -1895,6 +1956,11 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers = new_mods.state();
             }
+            WindowEvent::Occluded(false) | WindowEvent::Focused(true)
+                if self.is_window_visible() =>
+            {
+                self.request_redraw();
+            }
             WindowEvent::Focused(false) => {
                 #[cfg(target_os = "macos")]
                 if self.config.hide_on_focus_loss
@@ -1914,8 +1980,8 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_cursor_moved(position.x as f32, position.y as f32);
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                self.handle_mouse_wheel(delta);
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                self.handle_mouse_wheel(delta, phase);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.handle_mouse_input(event_loop, state, button);
@@ -1937,7 +2003,7 @@ fn render_pane(
     is_focused: bool,
     is_split: bool,
     theme: &PaneRenderTheme,
-) {
+) -> Option<HitRect> {
     let max_cols = usize::from(pane.cols);
     let max_rows = usize::from(pane.rows);
 
@@ -2079,6 +2145,98 @@ fn render_pane(
             color,
         );
     }
+
+    if snapshot.scroll_offset == 0 {
+        return None;
+    }
+
+    let bar_w = (4.0 * theme.scale).round().max(2.0);
+    let bar_margin = (2.0 * theme.scale).round().max(1.0);
+    let bar_x = pane.outer_x + pane.outer_w - bar_w - bar_margin;
+    let track_y = pane.y;
+    let track_h = (theme.term_h - pane.y * 2.0).max(0.0);
+    let total_history = snapshot.cold_lines.saturating_add(snapshot.hot_lines);
+    if let Some((thumb_y, thumb_h)) = scrollbar_thumb_rect(
+        track_y,
+        track_h,
+        theme.scale,
+        snapshot.rows,
+        total_history,
+        snapshot.scroll_offset,
+    ) {
+        GpuState::push_rect(
+            instances,
+            bar_x,
+            thumb_y,
+            bar_w,
+            thumb_h,
+            triple_rgba(theme.palette.fg, 0.35),
+        );
+    }
+
+    let label = format!("↓ +{}", snapshot.scroll_offset);
+    let pad_x = (6.0 * theme.scale).round();
+    let pad_y = (3.0 * theme.scale).round();
+    let pill_w = (label.chars().count() as f32) * theme.cell_w + pad_x * 2.0;
+    let pill_h = theme.cell_h + pad_y * 2.0;
+    let pill_x = (bar_x - (6.0 * theme.scale).round() - pill_w)
+        .max(pane.outer_x + (4.0 * theme.scale).round());
+    let pill_y = (theme.term_h - pill_h - (6.0 * theme.scale).round()).max(pane.y);
+    let accent_h = theme.scale.round().max(1.0);
+
+    GpuState::push_rect(
+        instances,
+        pill_x,
+        pill_y,
+        pill_w,
+        pill_h,
+        triple_rgba(theme.palette.tab_active_bg, 0.92),
+    );
+    GpuState::push_rect(
+        instances,
+        pill_x,
+        pill_y,
+        pill_w,
+        accent_h,
+        triple_rgba(theme.palette.selection_bg, 0.85),
+    );
+    gpu.push_text(
+        instances,
+        &label,
+        [pill_x + pad_x, pill_y + pad_y],
+        true,
+        false,
+        theme.fg_default,
+    );
+
+    Some(HitRect {
+        x: pill_x,
+        y: pill_y,
+        w: pill_w,
+        h: pill_h,
+        action: UiAction::ScrollToBottom(pane.side),
+    })
+}
+
+fn scrollbar_thumb_rect(
+    track_y: f32,
+    track_h: f32,
+    scale: f32,
+    rows: usize,
+    total_history: usize,
+    scroll_offset: usize,
+) -> Option<(f32, f32)> {
+    if scroll_offset == 0 || total_history == 0 || track_h <= 0.0 {
+        return None;
+    }
+    let total_lines = (total_history + rows).max(1) as f32;
+    let visible_ratio = (rows as f32 / total_lines).clamp(0.0, 1.0);
+    let min_thumb_h = (24.0 * scale).min(track_h);
+    let thumb_h = (track_h * visible_ratio).max(min_thumb_h).min(track_h);
+    let max_travel = (track_h - thumb_h).max(0.0);
+    let frac_from_top = 1.0 - (scroll_offset.min(total_history) as f32 / total_history as f32);
+    let thumb_y = track_y + max_travel * frac_from_top;
+    Some((thumb_y, thumb_h))
 }
 
 fn push_cursor(
@@ -2255,12 +2413,10 @@ fn should_report_mouse_input(
     }
 }
 
-/// Converts a wheel delta into scroll steps: one wheel event per notch for mouse-reporting apps
-/// (like iTerm2/xterm, so `mc` moves one line), three lines per notch for bliq's own scrollback.
-fn wheel_steps(delta: MouseScrollDelta, cell_h: f32, mouse_reporting: bool) -> f32 {
+/// Converts a wheel delta into scroll steps: one line or event per notch, or pixel delta in cells.
+fn wheel_steps(delta: MouseScrollDelta, cell_h: f32) -> f32 {
     match delta {
-        MouseScrollDelta::LineDelta(_, y) if mouse_reporting => y,
-        MouseScrollDelta::LineDelta(_, y) => y * 3.0,
+        MouseScrollDelta::LineDelta(_, y) => y,
         MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / cell_h.max(1.0),
     }
 }
@@ -2679,12 +2835,36 @@ mod tests {
     }
 
     #[test]
-    fn wheel_notch_sends_one_event_to_mouse_apps_and_three_lines_to_scrollback() {
-        let notch = MouseScrollDelta::LineDelta(0.0, 1.0);
-        assert_eq!(wheel_steps(notch, 20.0, true), 1.0);
-        assert_eq!(wheel_steps(notch, 20.0, false), 3.0);
+    fn wheel_notch_sends_one_line_or_event_per_notch() {
+        let up = MouseScrollDelta::LineDelta(0.0, 1.0);
+        let down = MouseScrollDelta::LineDelta(0.0, -1.0);
+        assert_eq!(wheel_steps(up, 20.0), 1.0);
+        assert_eq!(wheel_steps(down, 20.0), -1.0);
         let pixels = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, 40.0));
-        assert_eq!(wheel_steps(pixels, 20.0, true), 2.0);
+        assert_eq!(wheel_steps(pixels, 20.0), 2.0);
+    }
+
+    #[test]
+    fn scrollbar_thumb_tracks_offset_and_hides_at_bottom() {
+        assert_eq!(scrollbar_thumb_rect(10.0, 200.0, 1.0, 24, 100, 0), None);
+        assert_eq!(scrollbar_thumb_rect(10.0, 200.0, 1.0, 24, 0, 5), None);
+
+        let (top_y, top_h) =
+            scrollbar_thumb_rect(10.0, 200.0, 1.0, 24, 100, 100).expect("thumb visible at top");
+        assert_eq!(top_y, 10.0);
+        assert!(top_h >= 24.0);
+
+        let (mid_y, _) =
+            scrollbar_thumb_rect(10.0, 200.0, 1.0, 24, 100, 50).expect("thumb visible mid-history");
+        assert!(mid_y > top_y);
+
+        // When new output arrives while scrolled up (both history and offset grow), the thumb rises and shrinks.
+        let (before_y, before_h) =
+            scrollbar_thumb_rect(10.0, 400.0, 1.0, 24, 200, 20).expect("thumb before output");
+        let (after_y, after_h) =
+            scrollbar_thumb_rect(10.0, 400.0, 1.0, 24, 400, 220).expect("thumb after output");
+        assert!(after_y < before_y);
+        assert!(after_h < before_h);
     }
 
     #[test]
