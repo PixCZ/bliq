@@ -48,6 +48,7 @@ Core invariants:
 | `scripts/bundle-app.sh`       | Builds signed `bliq.app` bundle + `.icns` icon and optional `/Applications` |
 | `scripts/create-dev-cert.sh`  | One-time self-signed code signing certificate for release bottles           |
 | `packaging/homebrew/bliq.rb`  | Source-build Homebrew formula (`bliq.app`, `bin/bliq`, `brew services`)     |
+| `packaging/release-notes/`    | User-facing notes per tag (`vX.Y.Z.md`), placed on the GitHub Release       |
 | `.github/workflows/`          | CI (`check.sh` + release build) and release (GitHub Release + SBOM)         |
 | `.claude/rules/code-style.md` | Style, lint policy, UI paint-path, and file-layout conventions              |
 | `.claude/rules/testing.md`    | Verification commands, test scope, and isolation rules                      |
@@ -92,13 +93,25 @@ Follow Ponytail minimalism and `storytold/artcraft` discipline:
   1. Check crate updates (`cargo update --dry-run --verbose` and direct deps in `Cargo.toml` via
      `cargo info`), apply compatible/supported updates, and bump `version` in `Cargo.toml`.
   2. Verify with `./scripts/check.sh` and `cargo build --release --locked`.
-  3. Commit on `main`, create annotated tag `vX.Y.Z`, and push `main` + `vX.Y.Z` to `PixCZ/bliq`.
+  3. Write `packaging/release-notes/vX.Y.Z.md` (exactly the tag's name; draft it as `next.md` while
+     working). The workflow reads it from the tagged commit and puts it above the install section, so
+     commit it before tagging. Written for people who use bliq, not developers;
+     `packaging/release-notes/v0.1.5.md` is the model:
+     - **One theme with a name** as the heading (`## Pick your keyboard`), then a short paragraph on
+       what the release means for the user. Not a list of changes.
+     - **Two to five bullets**, each a bold benefit plus one plain sentence on what the user notices.
+     - **Small fixes in one "Also:" sentence.** Leave out what users cannot notice: refactoring,
+       tests, CI, docs, dependency bumps.
+     - Then `### Removed` (only when something went away, with what to do instead) and
+       `### Updating` (`brew upgrade bliq`, plus anything the user must change by hand).
+     - Fits on one screen. No internal names (`alacritty_terminal`, IPC, LZ4); say what it does.
+  4. Commit on `main`, create annotated tag `vX.Y.Z`, and push `main` + `vX.Y.Z` to `PixCZ/bliq`.
      The tag triggers `.github/workflows/release.yml`, which creates the GitHub Release (if missing)
      and attaches the CycloneDX SBOM `bliq-X.Y.Z.sbom.json`. Release notes always say that
      installation is via Homebrew only (`brew tap PixCZ/tap`, `brew trust --formula
      pixcz/tap/bliq`, `brew install PixCZ/tap/bliq`; no DMG); keep that when
      editing notes or creating a release by hand.
-  4. The same workflow builds the Apple Silicon bottle on `macos-15` from `packaging/homebrew/bliq.rb`
+  5. The same workflow builds the Apple Silicon bottle on `macos-15` from `packaging/homebrew/bliq.rb`
      (the formula's source of truth; edit it, never the tap directly), uploads it to the release,
      and pushes the formula with `url`, `sha256` and the `bottle do` block to `PixCZ/homebrew-tap`.
      That needs the `TAP_TOKEN` secret (fine-grained token, Contents read/write on
@@ -107,5 +120,5 @@ Follow Ponytail minimalism and `storytold/artcraft` discipline:
      created once by `scripts/create-dev-cert.sh`; never replace it, a new certificate resets
      users' macOS privacy permissions). Re-run for an existing tag with
      `gh workflow run release.yml --repo PixCZ/bliq -f tag=vX.Y.Z`.
-  5. The SBOM and the bottle get GitHub build provenance attestations; verify a downloaded file
+  6. The SBOM and the bottle get GitHub build provenance attestations; verify a downloaded file
      with `gh attestation verify <file> -R PixCZ/bliq`.

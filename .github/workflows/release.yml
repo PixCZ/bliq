@@ -1,6 +1,7 @@
 # Release for a pushed tag (or a chosen existing tag via workflow_dispatch):
 # - `release`: creates the GitHub Release if it does not exist yet, with the Homebrew install
-#   instructions (Homebrew is the only distribution channel; there is no DMG), and attaches a
+#   instructions (Homebrew is the only distribution channel; there is no DMG) below the notes from
+#   `packaging/release-notes/<tag>.md`, and attaches a
 #   CycloneDX SBOM (`bliq-<version>.sbom.json`) of what the macOS build links. Cargo.lock (which
 #   GitHub's own alerts read) also lists crates of other platforms.
 # - `bottle`: builds the Apple Silicon Homebrew bottle from the tag's tarball with the formula from
@@ -71,7 +72,14 @@ jobs:
             echo "Release $TAG exists; keeping its notes."
             exit 0
           fi
-          cat > notes.md <<'EOF'
+          # packaging/release-notes/<tag>.md from the tagged commit, when there is one, goes first.
+          notes="packaging/release-notes/$TAG.md"
+          if [ -f "$notes" ]; then
+            { cat "$notes"; echo; } > notes.md
+          else
+            : > notes.md
+          fi
+          cat >> notes.md <<'EOF'
           ## Install
 
           ```sh
