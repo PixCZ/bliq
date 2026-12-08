@@ -161,16 +161,33 @@ impl ColorScheme {
 pub enum KeymapProfile {
     #[default]
     Macos,
+    Linux,
     LinuxSwapped,
 }
 
 impl KeymapProfile {
-    pub const ALL: [Self; 2] = [Self::Macos, Self::LinuxSwapped];
+    pub const ALL: [Self; 3] = [Self::Macos, Self::Linux, Self::LinuxSwapped];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Macos => "macOS (Default)",
+            Self::Macos => "macOS (Apple native)",
+            Self::Linux => "Linux (Standard Mac keyboard)",
             Self::LinuxSwapped => "Linux / Yakuake (Ctrl/Cmd swapped)",
+        }
+    }
+
+    /// One-line summary shown in the setup wizard and Settings; the full list is in README.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Macos => {
+                "Terminal.app / iTerm2 conventions: Cmd+C only copies, Cmd+D splits, Cmd+H hides."
+            }
+            Self::Linux => {
+                "Linux habits on an Apple keyboard: Ctrl+Shift+T/W/C/V, Cmd+C without a selection sends Ctrl+C, Cmd+D sends Ctrl+D, middle-click pastes."
+            }
+            Self::LinuxSwapped => {
+                "PC keyboard with Ctrl↔Cmd swapped in macOS: Linux keys on their physical places (Ctrl+C/V, Ctrl+Shift+T/W, Shift+←/→ tabs, Ctrl+←/→ words)."
+            }
         }
     }
 }
@@ -212,8 +229,8 @@ impl Default for Config {
             hotkey: Some("F12".to_owned()),
             shell: None,
             term_env: "xterm-256color".to_owned(),
-            cmd_c_sends_sigint_without_selection: true,
-            middle_click_paste: true,
+            cmd_c_sends_sigint_without_selection: false,
+            middle_click_paste: false,
             hide_on_focus_loss: true,
             show_menu_bar_icon: false,
             restore_session: true,
@@ -290,6 +307,13 @@ impl Config {
         let body = toml::to_string_pretty(&self.clone().clamped())
             .map_err(|err| io::Error::other(err.to_string()))?;
         write_private_file(path, &body)
+    }
+
+    pub fn apply_keymap_profile(&mut self, profile: KeymapProfile) {
+        self.keymap_profile = profile;
+        let linux_style = !matches!(profile, KeymapProfile::Macos);
+        self.cmd_c_sends_sigint_without_selection = linux_style;
+        self.middle_click_paste = linux_style;
     }
 
     pub fn clamped(mut self) -> Self {
@@ -381,8 +405,8 @@ mod tests {
         assert_eq!(cfg.hotkey.as_deref(), Some("F12"));
         assert_eq!(cfg.shell, None);
         assert_eq!(cfg.term_env, "xterm-256color");
-        assert!(cfg.cmd_c_sends_sigint_without_selection);
-        assert!(cfg.middle_click_paste);
+        assert!(!cfg.cmd_c_sends_sigint_without_selection);
+        assert!(!cfg.middle_click_paste);
         assert!(cfg.hide_on_focus_loss);
         assert!(!cfg.show_menu_bar_icon);
         assert!(cfg.restore_session);
@@ -410,7 +434,7 @@ hide_on_focus_loss = false
         assert_eq!(cfg.hot_scrollback_lines, 2000);
         assert_eq!(cfg.hotkey.as_deref(), Some("F12"));
         assert_eq!(cfg.term_env, "xterm-256color");
-        assert!(cfg.cmd_c_sends_sigint_without_selection);
+        assert!(!cfg.cmd_c_sends_sigint_without_selection);
         assert!(!cfg.show_menu_bar_icon);
         let _ = fs::remove_file(&path);
     }
@@ -496,5 +520,35 @@ hide_on_focus_loss = false
         let loaded = Config::load_from(&path);
         assert_eq!(loaded, cfg);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_keymap_profile_and_linux_roundtrip() {
+        let mut cfg = Config::default();
+        assert!(!cfg.cmd_c_sends_sigint_without_selection);
+        assert!(!cfg.middle_click_paste);
+
+        cfg.apply_keymap_profile(KeymapProfile::Linux);
+        assert_eq!(cfg.keymap_profile, KeymapProfile::Linux);
+        assert!(cfg.cmd_c_sends_sigint_without_selection);
+        assert!(cfg.middle_click_paste);
+
+        let dir = std::env::temp_dir().join(format!("bliq-cfg-linux-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        cfg.save_to(&path).expect("save linux config");
+        let raw = fs::read_to_string(&path).expect("read linux config");
+        assert!(raw.contains("keymap_profile = \"linux\""));
+        assert_eq!(Config::load_from(&path), cfg);
+        let _ = fs::remove_dir_all(&dir);
+
+        cfg.apply_keymap_profile(KeymapProfile::Macos);
+        assert_eq!(cfg.keymap_profile, KeymapProfile::Macos);
+        assert!(!cfg.cmd_c_sends_sigint_without_selection);
+        assert!(!cfg.middle_click_paste);
+
+        cfg.apply_keymap_profile(KeymapProfile::LinuxSwapped);
+        assert_eq!(cfg.keymap_profile, KeymapProfile::LinuxSwapped);
+        assert!(cfg.cmd_c_sends_sigint_without_selection);
+        assert!(cfg.middle_click_paste);
     }
 }

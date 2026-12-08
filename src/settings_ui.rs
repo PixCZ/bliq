@@ -22,6 +22,12 @@ enum SettingsTab {
     Hotkey,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnboardingStep {
+    Style,
+    Hotkey,
+}
+
 /// Events produced by `SettingsWindow::handle_window_event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsWindowEvent {
@@ -61,7 +67,7 @@ pub struct SettingsWindow {
     quick_action_installed: bool,
     quick_action_shortcut: Option<String>,
     ipc_verified: bool,
-    onboarding: bool,
+    onboarding_step: Option<OnboardingStep>,
     detected_ctrl_cmd_swap: bool,
     status: Option<String>,
 }
@@ -75,7 +81,7 @@ impl SettingsWindow {
     ) -> Result<Self, String> {
         let attrs = Window::default_attributes()
             .with_title("bliq Settings")
-            .with_inner_size(LogicalSize::new(560.0, 560.0))
+            .with_inner_size(LogicalSize::new(580.0, 600.0))
             .with_resizable(true);
 
         let window = event_loop
@@ -159,7 +165,7 @@ impl SettingsWindow {
             modifiers: ModifiersState::empty(),
             active_tab: if !onboarding && detected_ctrl_cmd_swap {
                 SettingsTab::General
-            } else if onboarding || !hotkey_setup_complete {
+            } else if !hotkey_setup_complete {
                 SettingsTab::Hotkey
             } else {
                 SettingsTab::General
@@ -169,7 +175,7 @@ impl SettingsWindow {
             quick_action_installed,
             quick_action_shortcut,
             ipc_verified: false,
-            onboarding,
+            onboarding_step: onboarding.then_some(OnboardingStep::Style),
             detected_ctrl_cmd_swap,
             status: None,
         })
@@ -275,6 +281,11 @@ impl SettingsWindow {
         let egui_ctx = self.egui_ctx.clone();
         let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
+                if let Some(step) = self.onboarding_step {
+                    self.draw_onboarding_wizard(ui, step, config, recording_hotkey, &mut actions);
+                    return;
+                }
+
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.active_tab, SettingsTab::General, "General");
                     ui.selectable_value(&mut self.active_tab, SettingsTab::Hotkey, "Hotkey");
@@ -283,7 +294,7 @@ impl SettingsWindow {
 
                 if self.detected_ctrl_cmd_swap
                     && !config.ctrl_cmd_swap_prompt_dismissed
-                    && config.keymap_profile == KeymapProfile::Macos
+                    && config.keymap_profile != KeymapProfile::LinuxSwapped
                 {
                     egui::Frame::group(ui.style())
                         .fill(egui::Color32::from_rgb(35, 52, 72))
@@ -299,12 +310,12 @@ impl SettingsWindow {
                             );
                             ui.horizontal(|ui| {
                                 if ui.button("Enable Linux / Yakuake mode").clicked() {
-                                    config.keymap_profile = KeymapProfile::LinuxSwapped;
+                                    config.apply_keymap_profile(KeymapProfile::LinuxSwapped);
                                     config.ctrl_cmd_swap_prompt_dismissed = true;
                                     self.detected_ctrl_cmd_swap = false;
                                     actions.push(SettingsAction::SaveConfig);
                                 }
-                                if ui.button("Keep macOS defaults").clicked() {
+                                if ui.button("Keep current profile").clicked() {
                                     config.ctrl_cmd_swap_prompt_dismissed = true;
                                     self.detected_ctrl_cmd_swap = false;
                                     actions.push(SettingsAction::SaveConfig);
@@ -524,6 +535,7 @@ impl SettingsWindow {
                     .spacing([14.0, 8.0])
                     .show(ui, |ui| {
                         ui.label("Keyboard profile:");
+                        let mut selected_profile = config.keymap_profile;
                         egui::ComboBox::from_id_salt("keymap_profile_combo")
                             .selected_text(config.keymap_profile.label())
                             .width(240.0)
@@ -531,12 +543,13 @@ impl SettingsWindow {
                                 for profile in KeymapProfile::ALL {
                                     if ui
                                         .selectable_value(
-                                            &mut config.keymap_profile,
+                                            &mut selected_profile,
                                             profile,
                                             profile.label(),
                                         )
                                         .changed()
                                     {
+                                        config.apply_keymap_profile(selected_profile);
                                         config.ctrl_cmd_swap_prompt_dismissed = true;
                                         self.detected_ctrl_cmd_swap = false;
                                     }
@@ -578,7 +591,7 @@ impl SettingsWindow {
                 {
                     actions.push(SettingsAction::TrayIconChanged);
                 }
-                ui.add_enabled_ui(config.keymap_profile == KeymapProfile::Macos, |ui| {
+                ui.add_enabled_ui(config.keymap_profile != KeymapProfile::LinuxSwapped, |ui| {
                     ui.checkbox(
                         &mut config.cmd_c_sends_sigint_without_selection,
                         "Cmd+C sends Ctrl+C without selection",
@@ -600,16 +613,207 @@ impl SettingsWindow {
                 });
 
                 ui.add_space(4.0);
-                let hint = match config.keymap_profile {
-                    KeymapProfile::Macos => {
-                        "Shortcuts: Cmd+T/W (or Ctrl+Shift+T/W), Ctrl/Cmd+Shift+E (split), Ctrl+Shift+Left/Right (panes), Cmd+Shift+Left/Right, Option+Arrows (words)."
-                    }
-                    KeymapProfile::LinuxSwapped => {
-                        "Physical Ctrl: Ctrl+C (copy/SIGINT), Ctrl+V (paste), Ctrl+D/W/R/L to shell, Ctrl+Shift+T/W/E/C/V/K, Shift+Left/Right (tabs), Ctrl+Arrows (words)."
-                    }
-                };
+                let hint = format!(
+                    "{} Full list: README → Keyboard Shortcuts.",
+                    config.keymap_profile.description()
+                );
                 ui.label(egui::RichText::new(hint).small().weak());
             });
+    }
+
+    fn draw_onboarding_wizard(
+        &mut self,
+        ui: &mut egui::Ui,
+        step: OnboardingStep,
+        config: &mut Config,
+        recording_hotkey: bool,
+        actions: &mut Vec<SettingsAction>,
+    ) {
+        let step_label = match step {
+            OnboardingStep::Style => "Step 1 of 2 — Keyboard & Style",
+            OnboardingStep::Hotkey => "Step 2 of 2 — Drop-Down Hotkey",
+        };
+        ui.horizontal(|ui| {
+            ui.heading("Welcome to bliq");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(step_label)
+                        .color(egui::Color32::from_rgb(136, 192, 208))
+                        .strong(),
+                );
+            });
+        });
+        ui.separator();
+
+        match step {
+            OnboardingStep::Style => {
+                self.draw_onboarding_style_step(ui, config, actions);
+            }
+            OnboardingStep::Hotkey => {
+                self.draw_onboarding_hotkey_step(ui, config, recording_hotkey, actions);
+            }
+        }
+    }
+
+    fn draw_onboarding_style_step(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        actions: &mut Vec<SettingsAction>,
+    ) {
+        let max_scroll_h = (ui.available_height() - 42.0).max(180.0);
+        egui::ScrollArea::vertical()
+            .max_height(max_scroll_h)
+            .show(ui, |ui| {
+                ui.strong("How do you want bliq to behave?");
+                ui.label(
+                    egui::RichText::new(
+                        "Choose the preset that matches your keyboard and habits. You can change everything anytime in Settings.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(8.0);
+
+                let cards = [
+                    (KeymapProfile::Macos, false),
+                    (KeymapProfile::Linux, false),
+                    (KeymapProfile::LinuxSwapped, self.detected_ctrl_cmd_swap),
+                ];
+
+                for (profile, detected) in cards {
+                    let selected = config.keymap_profile == profile;
+                    let fill = if selected {
+                        egui::Color32::from_rgb(35, 52, 72)
+                    } else {
+                        ui.style().visuals.faint_bg_color
+                    };
+                    let stroke = if selected {
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(136, 192, 208))
+                    } else {
+                        ui.style().visuals.widgets.noninteractive.bg_stroke
+                    };
+
+                    let mut radio_clicked = false;
+                    let frame_resp = egui::Frame::group(ui.style())
+                        .fill(fill)
+                        .stroke(stroke)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .radio(selected, egui::RichText::new(profile.label()).strong())
+                                    .clicked()
+                                {
+                                    radio_clicked = true;
+                                }
+                                if detected {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(130, 210, 140),
+                                                egui::RichText::new("Detected on this Mac")
+                                                    .small()
+                                                    .strong(),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                            ui.label(egui::RichText::new(profile.description()).small());
+                        });
+
+                    let card_clicked = frame_resp
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked();
+                    if radio_clicked || card_clicked {
+                        config.apply_keymap_profile(profile);
+                    }
+                    ui.add_space(6.0);
+                }
+
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(&mut config.show_menu_bar_icon, "Show menu bar icon")
+                    .changed()
+                {
+                    actions.push(SettingsAction::TrayIconChanged);
+                }
+                ui.label(
+                    egui::RichText::new("Helpful on MacBooks before you set a custom hotkey.")
+                        .small()
+                        .weak(),
+                );
+            });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Next: Hotkey →").clicked() {
+                self.onboarding_step = Some(OnboardingStep::Hotkey);
+            }
+            if ui.button("Skip & Finish").clicked() {
+                actions.push(SettingsAction::SaveConfig);
+                actions.push(SettingsAction::Close);
+            }
+            if let Some(msg) = &self.status {
+                ui.label(egui::RichText::new(msg).small());
+            }
+        });
+    }
+
+    fn draw_onboarding_hotkey_step(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &Config,
+        recording_hotkey: bool,
+        actions: &mut Vec<SettingsAction>,
+    ) {
+        let max_scroll_h = (ui.available_height() - 42.0).max(180.0);
+        egui::ScrollArea::vertical()
+            .max_height(max_scroll_h)
+            .show(ui, |ui| {
+                let tip = match config.keymap_profile {
+                    KeymapProfile::Macos | KeymapProfile::Linux => {
+                        "Default is F12. On MacBooks, F12 controls volume unless standard function keys are enabled — click 'Change hotkey...' to bind Option+Space or Ctrl+` instead."
+                    }
+                    KeymapProfile::LinuxSwapped => {
+                        "Default is F12 (Yakuake style). Click 'Change hotkey...' to pick another key, or install the Quick Action below so it works in password prompts."
+                    }
+                };
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(35, 52, 72))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.colored_label(
+                            egui::Color32::from_rgb(136, 192, 208),
+                            egui::RichText::new(tip).strong(),
+                        );
+                    });
+                ui.add_space(8.0);
+                self.draw_hotkey_controls(ui, config, recording_hotkey, actions);
+            });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("← Back").clicked() {
+                if recording_hotkey {
+                    actions.push(SettingsAction::CancelHotkeyRecord);
+                }
+                self.onboarding_step = Some(OnboardingStep::Style);
+            }
+            if ui.button("Finish").clicked() {
+                actions.push(SettingsAction::SaveConfig);
+                actions.push(SettingsAction::Close);
+            }
+            if let Some(msg) = &self.status {
+                ui.label(egui::RichText::new(msg).small());
+            }
+        });
     }
 
     fn draw_hotkey_tab(
@@ -619,9 +823,23 @@ impl SettingsWindow {
         recording_hotkey: bool,
         actions: &mut Vec<SettingsAction>,
     ) {
+        let max_scroll_h = (ui.available_height() - 42.0).max(180.0);
+        egui::ScrollArea::vertical()
+            .max_height(max_scroll_h)
+            .show(ui, |ui| {
+                self.draw_hotkey_controls(ui, config, recording_hotkey, actions);
+            });
+    }
+
+    fn draw_hotkey_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &Config,
+        recording_hotkey: bool,
+        actions: &mut Vec<SettingsAction>,
+    ) {
         let green = egui::Color32::from_rgb(130, 210, 140);
         let amber = egui::Color32::from_rgb(235, 190, 95);
-        let max_scroll_h = (ui.available_height() - 42.0).max(180.0);
 
         let target_key = config.hotkey.as_deref().unwrap_or("your shortcut");
         let step1_done = self.quick_action_installed;
@@ -629,192 +847,168 @@ impl SettingsWindow {
         let step3_done = self.ipc_verified;
         let done_count = u8::from(step1_done) + u8::from(step2_done) + u8::from(step3_done);
 
-        egui::ScrollArea::vertical()
-            .max_height(max_scroll_h)
-            .show(ui, |ui| {
-                if self.onboarding {
-                    egui::Frame::group(ui.style())
-                        .fill(egui::Color32::from_rgb(35, 52, 72))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.colored_label(
-                                egui::Color32::from_rgb(136, 192, 208),
-                                egui::RichText::new(
-                                    "Welcome to bliq! Choose your toggle hotkey below (default: F12), then click Save or Close.",
-                                )
-                                .strong(),
-                            );
-                        });
-                    ui.add_space(8.0);
-                }
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong("Primary Global Hotkey (< 1 ms)");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let current = config.hotkey.as_deref().unwrap_or("Disabled");
+                ui.code(current);
 
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.strong("Primary Global Hotkey (< 1 ms)");
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let current = config.hotkey.as_deref().unwrap_or("Disabled");
-                        ui.code(current);
-
-                        if recording_hotkey {
-                            let cancel_btn =
-                                egui::Button::new("Press any key now... (Esc cancels)")
-                                    .fill(egui::Color32::from_rgb(59, 95, 138));
-                            if ui.add(cancel_btn).clicked() {
-                                actions.push(SettingsAction::CancelHotkeyRecord);
-                            }
-                        } else {
-                            if ui.button("Change hotkey...").clicked() {
-                                actions.push(SettingsAction::BeginHotkeyRecord);
-                            }
-                            if config.hotkey.is_some() && ui.button("Disable").clicked() {
-                                actions.push(SettingsAction::ClearHotkey);
-                            }
-                        }
-                    });
-                    if recording_hotkey {
-                        ui.label(
-                            egui::RichText::new(
-                                "Waiting for key or combo (e.g. F12, Option+Space)...",
-                            )
-                            .color(egui::Color32::from_rgb(136, 192, 208)),
-                        );
+                if recording_hotkey {
+                    let cancel_btn = egui::Button::new("Press any key now... (Esc cancels)")
+                        .fill(egui::Color32::from_rgb(59, 95, 138));
+                    if ui.add(cancel_btn).clicked() {
+                        actions.push(SettingsAction::CancelHotkeyRecord);
                     }
-                    ui.add_space(2.0);
-                    ui.label(
-                        "Works immediately in normal apps; macOS only blocks it inside password fields / Secure Input.",
-                    );
-                });
-
-                ui.add_space(10.0);
-                ui.heading("Password Fields / Secure Input (macOS Quick Action)");
-                ui.add_space(4.0);
-                if done_count == 3 {
-                    ui.colored_label(
-                        green,
-                        egui::RichText::new("All steps completed (3 / 3)").strong(),
-                    );
                 } else {
-                    ui.colored_label(
-                        amber,
-                        egui::RichText::new(format!("Progress: {done_count} / 3 steps completed"))
-                            .strong(),
-                    );
+                    if ui.button("Change hotkey...").clicked() {
+                        actions.push(SettingsAction::BeginHotkeyRecord);
+                    }
+                    if config.hotkey.is_some() && ui.button("Disable").clicked() {
+                        actions.push(SettingsAction::ClearHotkey);
+                    }
                 }
-                ui.add_space(4.0);
+            });
+            if recording_hotkey {
+                ui.label(
+                    egui::RichText::new("Waiting for key or combo (e.g. F12, Option+Space)...")
+                        .color(egui::Color32::from_rgb(136, 192, 208)),
+                );
+            }
+            ui.add_space(2.0);
+            ui.label(
+                "Works immediately in normal apps; macOS only blocks it inside password fields / Secure Input.",
+            );
+        });
+
+        ui.add_space(10.0);
+        ui.heading("Password Fields / Secure Input (macOS Quick Action)");
+        ui.add_space(4.0);
+        if done_count == 3 {
+            ui.colored_label(
+                green,
+                egui::RichText::new("All steps completed (3 / 3)").strong(),
+            );
+        } else {
+            ui.colored_label(
+                amber,
+                egui::RichText::new(format!("Progress: {done_count} / 3 steps completed")).strong(),
+            );
+        }
+        ui.add_space(4.0);
+        ui.label(format!(
+            "Adding the built-in macOS Quick Action makes {target_key} work even inside password prompts \
+             or sudo, and both run together safely without double-toggling (450 ms deduplication)."
+        ));
+
+        ui.add_space(10.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            draw_step_header(
+                ui,
+                "Step 1 — Install macOS Quick Action",
+                step1_done,
+                green,
+                amber,
+            );
+            ui.add_space(4.0);
+            if step1_done {
+                ui.colored_label(
+                    green,
+                    "Installed in ~/Library/Services/Toggle bliq.workflow",
+                );
+            } else {
+                ui.colored_label(amber, "Not installed yet");
+            }
+            ui.add_space(4.0);
+            let btn_label = if step1_done {
+                "Reinstall Quick Action"
+            } else {
+                "Install Quick Action"
+            };
+            #[cfg(target_os = "macos")]
+            if ui.button(btn_label).clicked() {
+                match macos::install_quick_action(&self.exe_path) {
+                    Ok(path) => {
+                        self.status = Some(format!("Installed: {}", path.display()));
+                        self.refresh_quick_action_status();
+                    }
+                    Err(err) => self.status = Some(format!("Install failed: {err}")),
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            draw_step_header(
+                ui,
+                &format!("Step 2 — Assign {target_key} in macOS System Settings"),
+                step2_done,
+                green,
+                amber,
+            );
+            ui.add_space(4.0);
+            if let Some(sc) = &self.quick_action_shortcut {
+                ui.colored_label(green, format!("Assigned shortcut: {sc}"));
+            } else {
+                ui.colored_label(amber, "No shortcut assigned yet");
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                #[cfg(target_os = "macos")]
+                if ui.button("Open Keyboard Shortcuts").clicked() {
+                    actions.push(SettingsAction::OpenKeyboardShortcuts);
+                }
+                if ui.button("Check status").clicked() {
+                    self.refresh_quick_action_status();
+                }
+            });
+            ui.add_space(6.0);
+            ui.label("1. Click Open Keyboard Shortcuts above.");
+            ui.label("2. In the left sidebar, click Services (Služby).");
+            ui.label("3. Expand General (Obecné) and make sure Toggle bliq is checked.");
+            ui.label(format!(
+                "4. On the right side of that row, double-click \"none\" (\"žádná\"), press {target_key}, and click Done (Hotovo)."
+            ));
+            ui.label("5. Return to this window — the status above updates automatically.");
+        });
+
+        ui.add_space(8.0);
+        let sock = ipc::default_socket_path();
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            draw_step_header(ui, "Step 3 — Verify IPC Toggle", step3_done, green, amber);
+            ui.add_space(4.0);
+            if ui.button("Test IPC Toggle").clicked() {
+                match ipc::send_command(&sock, IpcCommand::Toggle) {
+                    Ok(()) => {
+                        self.ipc_verified = true;
+                        self.status = Some("IPC toggle sent successfully".to_owned());
+                    }
+                    Err(err) => {
+                        self.ipc_verified = false;
+                        self.status = Some(format!("IPC error: {err}"));
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(format!(
+                "To verify Secure Input end-to-end, click any password field (or run `sudo -v` in another terminal) and press {target_key}."
+            ));
+        });
+
+        ui.add_space(8.0);
+        egui::CollapsingHeader::new("Diagnostics")
+            .default_open(false)
+            .show(ui, |ui| {
                 ui.label(format!(
-                    "Adding the built-in macOS Quick Action makes {target_key} work even inside password prompts \
-                     or sudo, and both run together safely without double-toggling (450 ms deduplication)."
+                    "Built-in hotkey: {}",
+                    config.hotkey.as_deref().unwrap_or("Disabled")
                 ));
-
-                ui.add_space(10.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    draw_step_header(
-                        ui,
-                        "Step 1 — Install macOS Quick Action",
-                        step1_done,
-                        green,
-                        amber,
-                    );
-                    ui.add_space(4.0);
-                    if step1_done {
-                        ui.colored_label(
-                            green,
-                            "Installed in ~/Library/Services/Toggle bliq.workflow",
-                        );
-                    } else {
-                        ui.colored_label(amber, "Not installed yet");
-                    }
-                    ui.add_space(4.0);
-                    let btn_label = if step1_done {
-                        "Reinstall Quick Action"
-                    } else {
-                        "Install Quick Action"
-                    };
-                    #[cfg(target_os = "macos")]
-                    if ui.button(btn_label).clicked() {
-                        match macos::install_quick_action(&self.exe_path) {
-                            Ok(path) => {
-                                self.status = Some(format!("Installed: {}", path.display()));
-                                self.refresh_quick_action_status();
-                            }
-                            Err(err) => self.status = Some(format!("Install failed: {err}")),
-                        }
-                    }
-                });
-
-                ui.add_space(8.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    draw_step_header(
-                        ui,
-                        &format!("Step 2 — Assign {target_key} in macOS System Settings"),
-                        step2_done,
-                        green,
-                        amber,
-                    );
-                    ui.add_space(4.0);
-                    if let Some(sc) = &self.quick_action_shortcut {
-                        ui.colored_label(green, format!("Assigned shortcut: {sc}"));
-                    } else {
-                        ui.colored_label(amber, "No shortcut assigned yet");
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        #[cfg(target_os = "macos")]
-                        if ui.button("Open Keyboard Shortcuts").clicked() {
-                            actions.push(SettingsAction::OpenKeyboardShortcuts);
-                        }
-                        if ui.button("Check status").clicked() {
-                            self.refresh_quick_action_status();
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.label("1. Click Open Keyboard Shortcuts above.");
-                    ui.label("2. In the left sidebar, click Services (Služby).");
-                    ui.label("3. Expand General (Obecné) and make sure Toggle bliq is checked.");
-                    ui.label(format!(
-                        "4. On the right side of that row, double-click \"none\" (\"žádná\"), press {target_key}, and click Done (Hotovo)."
-                    ));
-                    ui.label("5. Return to this window — the status above updates automatically.");
-                });
-
-                ui.add_space(8.0);
-                let sock = ipc::default_socket_path();
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    draw_step_header(ui, "Step 3 — Verify IPC Toggle", step3_done, green, amber);
-                    ui.add_space(4.0);
-                    if ui.button("Test IPC Toggle").clicked() {
-                        match ipc::send_command(&sock, IpcCommand::Toggle) {
-                            Ok(()) => {
-                                self.ipc_verified = true;
-                                self.status = Some("IPC toggle sent successfully".to_owned());
-                            }
-                            Err(err) => {
-                                self.ipc_verified = false;
-                                self.status = Some(format!("IPC error: {err}"));
-                            }
-                        }
-                    }
-                    ui.add_space(4.0);
-                    ui.label(format!(
-                        "To verify Secure Input end-to-end, click any password field (or run `sudo -v` in another terminal) and press {target_key}."
-                    ));
-                });
-
-                ui.add_space(8.0);
-                egui::CollapsingHeader::new("Diagnostics")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.label(format!(
-                            "Built-in hotkey: {}",
-                            config.hotkey.as_deref().unwrap_or("Disabled")
-                        ));
-                        ui.label(format!("Binary: {}", self.exe_path.display()));
-                        ui.label(format!("IPC socket: {}", sock.display()));
-                    });
+                ui.label(format!("Binary: {}", self.exe_path.display()));
+                ui.label(format!("IPC socket: {}", sock.display()));
             });
     }
 }

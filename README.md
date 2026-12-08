@@ -1,6 +1,8 @@
 # bliq
 
-A lightweight, Metal-accelerated Quake / Yakuake drop-down terminal for macOS that tries to behave like a Linux terminal: shortcuts, clipboard and mouse work the way they do on Linux. Written in Rust.
+bliq is a drop-down terminal emulator for macOS. Press `F12` and it slides down over whatever you are doing; press it again and it is gone.
+
+It is inspired by Quake and Yakuake, written in Rust and rendered on the GPU with Metal. You can use it with the usual macOS shortcuts or with the Linux habits you already have.
 
 ## Installation (Homebrew)
 
@@ -36,14 +38,16 @@ To build from source or develop locally, see [BUILDING.md](BUILDING.md).
 
 I chose Homebrew on purpose, and there is no DMG. A downloadable app has to be signed and notarized by Apple, otherwise macOS Gatekeeper blocks it, and that requires a paid Apple Developer Program membership. For a project this small I am not going to pay Apple for that. Homebrew installs formulae without the quarantine flag that triggers that check, whether it downloads a prebuilt bottle or builds bliq from source on your Mac, so nothing needs Apple's signature. That makes it the only practical way to distribute the app.
 
-## Linux Habits That Keep Working
+## Keyboard Profiles & Habits
 
-- **Yakuake-style drop-down**: `F12` drops the terminal down over everything and hides it again; by default it also hides when it loses focus.
-- **Linux terminal shortcuts**: `Ctrl+Shift+T/W` for tabs, `Ctrl+Shift+C/V` to copy and paste, `Ctrl+Shift+K` to clear scrollback, `Shift+PageUp/PageDown` to scroll. Plain `Ctrl` keys (`Ctrl+D/R/L/W/Z`…, and `Ctrl+C` when nothing is selected) go straight to the shell.
-- **Swapped `Ctrl↔Cmd` keyboards**: the `linux_swapped` profile (bliq detects the swap and offers to switch) puts shortcuts back on the physical keys you know from Linux, including `Ctrl+←/→` word jumps and `Shift+←/→` tab switching.
-- **Selection is separate from the clipboard**: selecting text does not overwrite the clipboard. Middle-click (or **Paste Selection** in the right-click menu, for trackpads) pastes the last text selected in bliq, as with the X11 primary selection, or the clipboard if you copied something newer.
-- **Mouse like xterm**: double-click selects a word, triple-click a line, `Option+drag` a block. In mouse-aware TUI apps (`mc`, `htop`, `nvim`, `tmux`), clicks go to the app; hold `Shift` to select or to open the right-click menu.
-- **xterm key sequences** for `Ctrl/Shift/Alt` + arrows, `Home/End`, `PageUp/PageDown` and `F1–F12`, so shell and editor bindings from Linux keep working. Native Czech keyboard input (`@ # [ ] { } | \`) is preserved.
+On first launch, a short setup wizard asks which keyboard profile you want and which key should show and hide bliq. You can change both later in **Settings (`Cmd+,`)**.
+
+- **`macos` (default)**: the usual Terminal.app / iTerm2 shortcuts. `Cmd+C` only copies, `Cmd+D` splits the tab, `Cmd+H` hides bliq.
+- **`linux`**: Linux habits on a normal Apple keyboard. `Ctrl+Shift+T/W/C/V` work, `Cmd+C` without a selection sends `Ctrl+C`, `Cmd+D` sends `Ctrl+D`, and middle-click pastes.
+- **`linux_swapped`**: for PC keyboards with `Ctrl` and `Cmd` swapped in macOS. bliq detects the swap and puts the shortcuts back on the physical keys you know from Linux and Yakuake.
+- **Hides on its own**: by default bliq also hides when it loses focus.
+- **Selection & mouse**: in `linux` and `linux_swapped`, selecting text does not touch the clipboard, and middle-click (or **Paste Selection** in the right-click menu) pastes the last selection. Double-click selects a word, triple-click a line, `Option+drag` a block. In mouse-aware TUI apps (`mc`, `htop`, `nvim`, `tmux`), clicks go to the app; hold `Shift` to select or open the right-click menu.
+- **xterm key sequences** for `Ctrl/Shift/Alt` + arrows, `Home/End`, `PageUp/PageDown` and `F1–F12`, with native Czech keyboard input (`@ # [ ] { } | \`) preserved.
 
 The full list is in [Keyboard Shortcuts](#keyboard-shortcuts).
 
@@ -59,37 +63,39 @@ The name **bliq** (pronounced /blɪk/, like *blick*, rhyming with *click*) comes
 - **Window mode for screen sharing**: right-click → **Show as Window** turns the drop-down, tabs and all, into an ordinary resizable window that stays open, appears in the Dock and `Cmd+Tab` — meant for sharing a single window in Teams or Zoom. Press `F12` again to turn it back into the drop-down.
 - **macOS Secure Input workaround ("Safe Mode")**: the built-in live-configurable global hotkey (default `F12`) can run alongside a system-level trigger via the `bliq toggle` IPC command (`$TMPDIR/bliq-$USER.sock`, < 1 ms via the GCD main queue) with automatic double-trigger deduplication (450 ms window). In **Settings → Hotkey**, you can install a native macOS Quick Action in one click and verify each setup step live.
 - **Lazy standalone Settings window (`Cmd+,`)**: the main terminal runs in pure `winit` + `wgpu` Metal with zero GUI overhead; opening Settings lazily spawns a separate GPU window using `egui` (`General` + `Hotkey`) and drops it from memory as soon as it is closed.
-- **Session restore (`~/.config/bliq/session.toml`)**: persists open tabs (including 50/50 side-by-side splits via `Ctrl+Shift+E` / `Cmd+Shift+E`, switching panes with `Ctrl+Shift+Arrows` or mouse click), current working directories (`proc_pidinfo`), full scrollback history with colors (LZ4 files in `~/.config/bliq/scrollback/`, newest 10 MiB per pane, saved on quit, logout, shutdown and `SIGTERM`), and active `ssh` sessions for automatic reconnection after restart.
+- **Session restore (`~/.config/bliq/session.toml`)**: persists open tabs (including 50/50 side-by-side splits), current working directories (`proc_pidinfo`), full scrollback history with colors (LZ4 files in `~/.config/bliq/scrollback/`, newest 10 MiB per pane, saved on quit, logout, shutdown and `SIGTERM`), and active `ssh` sessions for automatic reconnection after restart.
 - **Low RAM footprint**: keeps only the active screen and the last `2000` lines per tab in memory; older scrollback is compressed in 256-line chunks with **LZ4** into an immediately unlinked temporary file in `$TMPDIR` with a 4-chunk LRU cache. When hidden, the window generates zero GPU load.
 
 ## Keyboard Shortcuts
 
-Choose the keyboard profile in **Settings (`Cmd+,`) → General**. With `linux_swapped`, the keys
+Choose the keyboard profile in **Settings (`Cmd+,`) → General** (or during the first-launch wizard). With `linux_swapped`, the keys
 are the physical keys on a keyboard whose `Ctrl` and `Cmd` are swapped in macOS, so `Super` is the
 Windows/Cmd key.
 
-| Action                  | `macos` (default)                   | `linux_swapped`                         |
-| ----------------------- | ----------------------------------- | --------------------------------------- |
-| Show / hide bliq        | `F12` (set in Settings → Hotkey)    | `F12` (set in Settings → Hotkey)        |
-| New tab                 | `Cmd+T`, `Ctrl+Shift+T`             | `Ctrl+Shift+T`                          |
-| Close tab               | `Cmd+W`, `Ctrl+Shift+W`             | `Ctrl+Shift+W`                          |
-| Next / previous tab     | `Cmd+Shift+→/←`, `Ctrl+(Shift+)Tab` | `Shift+→/←`, `Ctrl+(Shift+)Tab`         |
-| Go to tab 1–9           | `Cmd+1…9`                           | `Super+1…9`                             |
-| Split side by side      | `Cmd+Shift+E`, `Ctrl+Shift+E`       | `Ctrl+Shift+E`                          |
-| Focus left / right pane | `Ctrl+Shift+←/→`, mouse click       | `Ctrl+Shift+←/→`, mouse click           |
-| Copy                    | `Cmd+C`¹, `Ctrl+Shift+C`            | `Ctrl+Shift+C`, `Ctrl+C` with selection |
-| Paste                   | `Cmd+V`, `Ctrl+Shift+V`             | `Ctrl+V`, `Ctrl+Shift+V`                |
-| Paste last selection    | middle-click, menu: Paste Selection | middle-click, menu: Paste Selection     |
-| Clear scrollback        | `Cmd+K`, `Ctrl+Shift+K`             | `Ctrl+Shift+K`                          |
-| Scroll by page          | `Shift+PageUp/PageDown`             | `Shift+PageUp/PageDown`                 |
-| Scroll by line          | mouse wheel                         | `Shift+↑/↓`, mouse wheel                |
-| Font size + / − / reset | `Cmd+=` / `Cmd+-` / `Cmd+0`         | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`          |
-| Settings                | `Cmd+,`                             | `Ctrl+,`                                |
-| Word left / right       | `Option+←/→`                        | `Ctrl+←/→`, `Alt+←/→`                   |
-| Delete word back / fwd  | `Option+Backspace/Delete`           | `Ctrl+Backspace/Delete`                 |
-| Line start / end        | `Cmd+←/→`                           | `Home` / `End`                          |
+| Action                  | `macos` (default)                                    | `linux`                                          | `linux_swapped`                         |
+| ----------------------- | ---------------------------------------------------- | ------------------------------------------------ | --------------------------------------- |
+| Show / hide bliq        | `F12` (Settings → Hotkey), `Cmd+H` (hide)            | `F12` (set in Settings → Hotkey)                 | `F12` (set in Settings → Hotkey)        |
+| New tab                 | `Cmd+T`                                              | `Cmd+T`, `Ctrl+Shift+T`                          | `Ctrl+Shift+T`                          |
+| Close tab / pane        | `Cmd+W`                                              | `Cmd+W`, `Ctrl+Shift+W`                          | `Ctrl+Shift+W`                          |
+| Next / previous tab     | `Cmd+Shift+]/[`, `Cmd+Shift+→/←`, `Ctrl+(Shift+)Tab` | `Shift+→/←`, `Cmd+Shift+→/←`, `Ctrl+(Shift+)Tab` | `Shift+→/←`, `Ctrl+(Shift+)Tab`         |
+| Go to tab 1–9           | `Cmd+1…9`                                            | `Cmd+1…9`                                        | `Super+1…9`                             |
+| Split side by side      | `Cmd+D`, `Cmd+Shift+E`                               | `Cmd+Shift+E`, `Ctrl+Shift+E`                    | `Ctrl+Shift+E`                          |
+| Focus left / right pane | `Cmd+Option+←/→`, `Cmd+[/]`, mouse click             | `Ctrl+Shift+←/→`, mouse click                    | `Ctrl+Shift+←/→`, mouse click           |
+| Copy                    | `Cmd+C` (with selection)                             | `Cmd+C`¹, `Ctrl+Shift+C`                         | `Ctrl+Shift+C`, `Ctrl+C` with selection |
+| Paste                   | `Cmd+V`                                              | `Cmd+V`, `Ctrl+Shift+V`                          | `Ctrl+V`, `Ctrl+Shift+V`                |
+| Paste last selection    | menu: Paste Selection (middle-click optional)        | middle-click, menu: Paste Selection              | middle-click, menu: Paste Selection     |
+| Clear scrollback        | `Cmd+K`                                              | `Cmd+K`, `Ctrl+Shift+K`                          | `Ctrl+Shift+K`                          |
+| Scroll by page          | `Cmd+PageUp/PageDown`, `Shift+PageUp/PageDown`       | `Shift+PageUp/PageDown`                          | `Shift+PageUp/PageDown`                 |
+| Scroll by line          | `Cmd+↑/↓`, mouse wheel                               | `Shift+↑/↓`, mouse wheel                         | `Shift+↑/↓`, mouse wheel                |
+| Font size + / − / reset | `Cmd+=` / `Cmd+-` / `Cmd+0`                          | `Cmd+=` / `Cmd+-` / `Cmd+0`                      | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`          |
+| Settings                | `Cmd+,`                                              | `Cmd+,`                                          | `Ctrl+,`                                |
+| Word left / right       | `Option+←/→`                                         | `Option+←/→`                                     | `Ctrl+←/→`, `Alt+←/→`                   |
+| Delete word back / fwd  | `Option+Backspace/Delete`                            | `Option+Backspace/Delete`                        | `Ctrl+Backspace/Delete`                 |
+| Line start / end        | `Cmd+←/→`                                            | `Cmd+←/→`                                        | `Home` / `End`                          |
+| Delete to start / end   | `Cmd+Backspace/Delete`                               | `Cmd+Backspace/Delete`                           | `Ctrl+U` / `Ctrl+K` (shell)             |
 
-¹ Without a selection, `Cmd+C` sends `Ctrl+C` (SIGINT) to the shell.
+¹ In `linux`, `Cmd+C` without a selection sends `Ctrl+C` (SIGINT) to the shell. **Settings → General** turns
+this on or off in both `linux` and `macos`, where it is off by default.
 
 Other `Ctrl` combinations (`Ctrl+C/D/R/L/W/Q` …) go straight to the shell. In TUI apps with
 mouse support (`mc`, `htop`, `nvim`, `tmux`), clicks go to the app as in xterm: hold `Shift` to

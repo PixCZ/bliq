@@ -418,8 +418,12 @@ impl QuakeApp {
         #[cfg(target_os = "macos")]
         {
             self.detected_ctrl_cmd_swap = !self.config.ctrl_cmd_swap_prompt_dismissed
-                && self.config.keymap_profile == KeymapProfile::Macos
+                && self.config.keymap_profile != KeymapProfile::LinuxSwapped
                 && macos::has_ctrl_cmd_modifier_swap();
+            if !self.config.onboarding_completed && self.detected_ctrl_cmd_swap {
+                self.config
+                    .apply_keymap_profile(KeymapProfile::LinuxSwapped);
+            }
         }
 
         if !self.start_hidden && (!self.config.onboarding_completed || self.detected_ctrl_cmd_swap)
@@ -1105,13 +1109,7 @@ impl QuakeApp {
                         self.request_redraw();
                     }
                 }
-                KeyAction::ToggleWindow => {
-                    if self.is_window_visible() {
-                        self.hide_window();
-                    } else {
-                        self.show_window();
-                    }
-                }
+                KeyAction::HideWindow => self.hide_window(),
                 KeyAction::FontSizeIncrease => self.adjust_font_size(1.0),
                 KeyAction::FontSizeDecrease => self.adjust_font_size(-1.0),
                 KeyAction::FontSizeReset => self.reset_font_size(),

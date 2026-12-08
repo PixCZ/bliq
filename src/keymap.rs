@@ -153,7 +153,7 @@ pub enum KeyAction {
     Copy,
     Paste,
     ClearScrollback,
-    ToggleWindow,
+    HideWindow,
     FontSizeIncrease,
     FontSizeDecrease,
     FontSizeReset,
@@ -175,7 +175,18 @@ pub fn translate_key(
                 return action;
             }
             if mods.cmd {
-                return translate_cmd_editing(key, mods);
+                return translate_cmd_editing(key, mods, false);
+            }
+            translate_terminal_key(key, mods, mode)
+        }
+        KeymapProfile::Linux => {
+            if let Some(action) =
+                translate_linux_mac_kb_shortcut(key, mods, mode, has_selection, opts)
+            {
+                return action;
+            }
+            if mods.cmd {
+                return translate_cmd_editing(key, mods, true);
             }
             translate_terminal_key(key, mods, mode)
         }
@@ -187,7 +198,9 @@ pub fn translate_key(
                 alt: mods.alt,
                 shift: mods.shift,
             };
-            if let Some(action) = translate_linux_shortcut(key, linux_mods, mode, has_selection) {
+            if let Some(action) =
+                translate_linux_swapped_shortcut(key, linux_mods, mode, has_selection)
+            {
                 return action;
             }
             if linux_mods.cmd {
@@ -229,6 +242,83 @@ pub fn format_paste(text: &str, bracketed_paste: bool) -> Vec<u8> {
 }
 
 fn translate_macos_shortcut(
+    key: Key,
+    mods: Modifiers,
+    mode: TermKeyMode,
+    has_selection: bool,
+    opts: KeymapOptions,
+) -> Option<KeyAction> {
+    if mods.cmd && !mods.ctrl && !mods.alt {
+        if !mods.shift {
+            return match key {
+                Key::Char('t' | 'T') => Some(KeyAction::NewTab),
+                Key::Char('w' | 'W') => Some(KeyAction::CloseTab),
+                Key::Char(c @ '1'..='9') => {
+                    Some(KeyAction::SelectTab((c as usize) - ('1' as usize)))
+                }
+                Key::Char('d' | 'D') => Some(KeyAction::SplitRight),
+                Key::Char('[') => Some(KeyAction::FocusLeftPane),
+                Key::Char(']') => Some(KeyAction::FocusRightPane),
+                Key::Char('h' | 'H') => Some(KeyAction::HideWindow),
+                Key::Char('c' | 'C') => {
+                    if has_selection {
+                        Some(KeyAction::Copy)
+                    } else if opts.cmd_c_sends_sigint_without_selection {
+                        Some(KeyAction::SendBytes(vec![0x03]))
+                    } else {
+                        Some(KeyAction::None)
+                    }
+                }
+                Key::Char('v' | 'V') => Some(KeyAction::Paste),
+                Key::Char('k' | 'K') => Some(KeyAction::ClearScrollback),
+                Key::Char('=' | '+') => Some(KeyAction::FontSizeIncrease),
+                Key::Char('-') => Some(KeyAction::FontSizeDecrease),
+                Key::Char('0') => Some(KeyAction::FontSizeReset),
+                Key::Char(',') => Some(KeyAction::OpenSettings),
+                Key::Up if !mode.alt_screen => Some(KeyAction::ScrollLines(1)),
+                Key::Down if !mode.alt_screen => Some(KeyAction::ScrollLines(-1)),
+                Key::PageUp if !mode.alt_screen => Some(KeyAction::ScrollPageUp),
+                Key::PageDown if !mode.alt_screen => Some(KeyAction::ScrollPageDown),
+                _ => None,
+            };
+        }
+        return match key {
+            Key::Right | Key::Char(']' | '}') => Some(KeyAction::NextTab),
+            Key::Left | Key::Char('[' | '{') => Some(KeyAction::PrevTab),
+            Key::Char('e' | 'E') => Some(KeyAction::SplitRight),
+            Key::Char('=' | '+') => Some(KeyAction::FontSizeIncrease),
+            _ => None,
+        };
+    }
+
+    if mods.cmd && mods.alt && !mods.ctrl && !mods.shift {
+        return match key {
+            Key::Left => Some(KeyAction::FocusLeftPane),
+            Key::Right => Some(KeyAction::FocusRightPane),
+            _ => None,
+        };
+    }
+
+    if mods.ctrl && !mods.cmd && !mods.alt && key == Key::Tab {
+        return Some(if mods.shift {
+            KeyAction::PrevTab
+        } else {
+            KeyAction::NextTab
+        });
+    }
+
+    if !mode.alt_screen && mods.shift && !mods.ctrl && !mods.alt && !mods.cmd {
+        return match key {
+            Key::PageUp => Some(KeyAction::ScrollPageUp),
+            Key::PageDown => Some(KeyAction::ScrollPageDown),
+            _ => None,
+        };
+    }
+
+    None
+}
+
+fn translate_linux_mac_kb_shortcut(
     key: Key,
     mods: Modifiers,
     mode: TermKeyMode,
@@ -295,18 +385,22 @@ fn translate_macos_shortcut(
         }
     }
 
-    if !mode.alt_screen && mods.shift && !mods.ctrl && !mods.alt && !mods.cmd {
-        return match key {
-            Key::PageUp => Some(KeyAction::ScrollPageUp),
-            Key::PageDown => Some(KeyAction::ScrollPageDown),
-            _ => None,
-        };
+    if mods.shift && !mods.ctrl && !mods.alt && !mods.cmd {
+        match key {
+            Key::Left => return Some(KeyAction::PrevTab),
+            Key::Right => return Some(KeyAction::NextTab),
+            Key::PageUp if !mode.alt_screen => return Some(KeyAction::ScrollPageUp),
+            Key::PageDown if !mode.alt_screen => return Some(KeyAction::ScrollPageDown),
+            Key::Up if !mode.alt_screen => return Some(KeyAction::ScrollLines(1)),
+            Key::Down if !mode.alt_screen => return Some(KeyAction::ScrollLines(-1)),
+            _ => {}
+        }
     }
 
     None
 }
 
-fn translate_linux_shortcut(
+fn translate_linux_swapped_shortcut(
     key: Key,
     mods: Modifiers,
     mode: TermKeyMode,
@@ -385,7 +479,7 @@ fn translate_linux_shortcut(
     None
 }
 
-fn translate_cmd_editing(key: Key, mods: Modifiers) -> KeyAction {
+fn translate_cmd_editing(key: Key, mods: Modifiers, cmd_d_sends_eof: bool) -> KeyAction {
     if mods.ctrl || mods.alt || mods.shift {
         return KeyAction::None;
     }
@@ -394,7 +488,7 @@ fn translate_cmd_editing(key: Key, mods: Modifiers) -> KeyAction {
         Key::Delete => KeyAction::SendBytes(vec![0x0b]),
         Key::Left => KeyAction::SendBytes(vec![0x01]),
         Key::Right => KeyAction::SendBytes(vec![0x05]),
-        Key::Char('d' | 'D') => KeyAction::SendBytes(vec![0x04]),
+        Key::Char('d' | 'D') if cmd_d_sends_eof => KeyAction::SendBytes(vec![0x04]),
         Key::Char('z' | 'Z') => KeyAction::SendBytes(vec![0x1f]),
         _ => KeyAction::None,
     }
@@ -575,6 +669,11 @@ mod tests {
         shift: true,
         ..NO_MODS
     };
+    const CMD_ALT: Modifiers = Modifiers {
+        cmd: true,
+        alt: true,
+        ..NO_MODS
+    };
 
     fn tr(key: Key, mods: Modifiers) -> KeyAction {
         translate_key(
@@ -586,6 +685,19 @@ mod tests {
         )
     }
 
+    fn tr_linux(key: Key, mods: Modifiers) -> KeyAction {
+        translate_key(
+            key,
+            mods,
+            TermKeyMode::default(),
+            false,
+            KeymapOptions {
+                cmd_c_sends_sigint_without_selection: true,
+                keymap_profile: KeymapProfile::Linux,
+            },
+        )
+    }
+
     fn bytes(b: &[u8]) -> KeyAction {
         KeyAction::SendBytes(b.to_vec())
     }
@@ -593,17 +705,29 @@ mod tests {
     #[test]
     fn tab_and_window_shortcuts() {
         assert_eq!(tr(Key::Char('t'), CMD), KeyAction::NewTab);
-        assert_eq!(tr(Key::Char('T'), CTRL_SHIFT), KeyAction::NewTab);
         assert_eq!(tr(Key::Char('w'), CMD), KeyAction::CloseTab);
-        assert_eq!(tr(Key::Char('W'), CTRL_SHIFT), KeyAction::CloseTab);
         assert_eq!(tr(Key::Tab, CTRL), KeyAction::NextTab);
         assert_eq!(tr(Key::Right, CMD_SHIFT), KeyAction::NextTab);
+        assert_eq!(tr(Key::Char(']'), CMD_SHIFT), KeyAction::NextTab);
+        assert_eq!(tr(Key::Char('}'), CMD_SHIFT), KeyAction::NextTab);
         assert_eq!(tr(Key::Tab, CTRL_SHIFT), KeyAction::PrevTab);
         assert_eq!(tr(Key::Left, CMD_SHIFT), KeyAction::PrevTab);
+        assert_eq!(tr(Key::Char('['), CMD_SHIFT), KeyAction::PrevTab);
+        assert_eq!(tr(Key::Char('{'), CMD_SHIFT), KeyAction::PrevTab);
+        assert_eq!(tr(Key::Char('h'), CMD), KeyAction::HideWindow);
 
         for (i, ch) in ('1'..='9').enumerate() {
             assert_eq!(tr(Key::Char(ch), CMD), KeyAction::SelectTab(i));
         }
+
+        // Pure macOS profile passes Ctrl+Shift+T/W/C/V/E/Arrows through to the terminal instead of intercepting as UI actions.
+        assert_eq!(tr(Key::Char('T'), CTRL_SHIFT), bytes(b"\x14"));
+        assert_eq!(tr(Key::Char('W'), CTRL_SHIFT), bytes(b"\x17"));
+        assert_eq!(tr(Key::Char('C'), CTRL_SHIFT), bytes(b"\x03"));
+        assert_eq!(tr(Key::Char('V'), CTRL_SHIFT), bytes(b"\x16"));
+        assert_eq!(tr(Key::Char('E'), CTRL_SHIFT), bytes(b"\x05"));
+        assert_eq!(tr(Key::Left, CTRL_SHIFT), bytes(b"\x1b[1;6D"));
+        assert_eq!(tr(Key::Right, CTRL_SHIFT), bytes(b"\x1b[1;6C"));
     }
 
     #[test]
@@ -618,9 +742,9 @@ mod tests {
             ..KeymapOptions::default()
         };
 
-        assert_eq!(tr(Key::Char('c'), CTRL_SHIFT), KeyAction::Copy);
         assert_eq!(tr(Key::Char('v'), CMD), KeyAction::Paste);
-        assert_eq!(tr(Key::Char('V'), CTRL_SHIFT), KeyAction::Paste);
+        assert_eq!(tr_linux(Key::Char('c'), CTRL_SHIFT), KeyAction::Copy);
+        assert_eq!(tr_linux(Key::Char('V'), CTRL_SHIFT), KeyAction::Paste);
 
         // Cmd+C with selection always copies regardless of option.
         assert_eq!(
@@ -660,8 +784,25 @@ mod tests {
             translate_key(Key::PageDown, SHIFT, normal, false, opts),
             KeyAction::ScrollPageDown
         );
+        assert_eq!(
+            translate_key(Key::Up, CMD, normal, false, opts),
+            KeyAction::ScrollLines(1)
+        );
+        assert_eq!(
+            translate_key(Key::Down, CMD, normal, false, opts),
+            KeyAction::ScrollLines(-1)
+        );
+        assert_eq!(
+            translate_key(Key::PageUp, CMD, normal, false, opts),
+            KeyAction::ScrollPageUp
+        );
+        assert_eq!(
+            translate_key(Key::PageDown, CMD, normal, false, opts),
+            KeyAction::ScrollPageDown
+        );
 
-        // In alt_screen, Shift+PageUp/PageDown pass through as modified xterm CSI sequences.
+        // In alt_screen, Shift+PageUp/PageDown pass through as modified xterm CSI sequences,
+        // and Cmd+Up/Down/PageUp/PageDown do not scrollback.
         assert_eq!(
             translate_key(Key::PageUp, SHIFT, alt_screen, false, opts),
             bytes(b"\x1b[5;2~")
@@ -669,6 +810,14 @@ mod tests {
         assert_eq!(
             translate_key(Key::PageDown, SHIFT, alt_screen, false, opts),
             bytes(b"\x1b[6;2~")
+        );
+        assert_eq!(
+            translate_key(Key::Up, CMD, alt_screen, false, opts),
+            KeyAction::None
+        );
+        assert_eq!(
+            translate_key(Key::PageUp, CMD, alt_screen, false, opts),
+            KeyAction::None
         );
     }
 
@@ -683,8 +832,15 @@ mod tests {
         assert_eq!(tr(Key::Delete, CMD), bytes(b"\x0b"));
         assert_eq!(tr(Key::Left, CMD), bytes(b"\x01"));
         assert_eq!(tr(Key::Right, CMD), bytes(b"\x05"));
-        assert_eq!(tr(Key::Char('d'), CMD), bytes(b"\x04"));
         assert_eq!(tr(Key::Char('z'), CMD), bytes(b"\x1f"));
+
+        // In pure macOS profile, Cmd+D splits pane instead of sending EOF.
+        assert_eq!(tr(Key::Char('d'), CMD), KeyAction::SplitRight);
+
+        // In Linux (standard Mac keyboard) profile, Cmd+D sends EOF and line editing matches.
+        assert_eq!(tr_linux(Key::Left, ALT), bytes(b"\x1bb"));
+        assert_eq!(tr_linux(Key::Backspace, CMD), bytes(b"\x15"));
+        assert_eq!(tr_linux(Key::Char('d'), CMD), bytes(b"\x04"));
 
         // Unhandled Cmd combinations must not leak characters to PTY.
         assert_eq!(tr(Key::Char('q'), CMD), KeyAction::None);
@@ -949,12 +1105,18 @@ mod tests {
         assert_eq!(tr(Key::Char('0'), CMD), KeyAction::FontSizeReset);
         assert_eq!(tr(Key::Char(','), CMD), KeyAction::OpenSettings);
         assert_eq!(tr(Key::Char('k'), CMD), KeyAction::ClearScrollback);
-        assert_eq!(tr(Key::Char('K'), CTRL_SHIFT), KeyAction::ClearScrollback);
-        assert_eq!(tr(Key::Char('T'), CMD_SHIFT), KeyAction::NewTab);
-        assert_eq!(tr(Key::Char('W'), CMD_SHIFT), KeyAction::CloseTab);
-        assert_eq!(tr(Key::Char('C'), CMD_SHIFT), KeyAction::Copy);
-        assert_eq!(tr(Key::Char('V'), CMD_SHIFT), KeyAction::Paste);
-        assert_eq!(tr(Key::Char('K'), CMD_SHIFT), KeyAction::ClearScrollback);
+        assert_eq!(
+            tr_linux(Key::Char('K'), CTRL_SHIFT),
+            KeyAction::ClearScrollback
+        );
+        assert_eq!(tr_linux(Key::Char('T'), CMD_SHIFT), KeyAction::NewTab);
+        assert_eq!(tr_linux(Key::Char('W'), CMD_SHIFT), KeyAction::CloseTab);
+        assert_eq!(tr_linux(Key::Char('C'), CMD_SHIFT), KeyAction::Copy);
+        assert_eq!(tr_linux(Key::Char('V'), CMD_SHIFT), KeyAction::Paste);
+        assert_eq!(
+            tr_linux(Key::Char('K'), CMD_SHIFT),
+            KeyAction::ClearScrollback
+        );
         assert_eq!(tr(Key::Up, SHIFT), bytes(b"\x1b[1;2A"));
         assert_eq!(tr(Key::Down, SHIFT), bytes(b"\x1b[1;2B"));
     }
@@ -1145,14 +1307,18 @@ mod tests {
             ..normal
         };
         let mac_opts = KeymapOptions::default();
+        let linux_mac_kb_opts = KeymapOptions {
+            cmd_c_sends_sigint_without_selection: true,
+            keymap_profile: KeymapProfile::Linux,
+        };
         let linux_opts = KeymapOptions {
             keymap_profile: KeymapProfile::LinuxSwapped,
             ..KeymapOptions::default()
         };
 
-        // macOS profile: Ctrl+Shift+E / Cmd+Shift+E split, Ctrl+Shift+Left/Right focus panes.
+        // Pure macOS profile: Cmd+D / Cmd+Shift+E split, Cmd+Option+Left/Right and Cmd+[/] focus panes.
         assert_eq!(
-            translate_key(Key::Char('e'), CTRL_SHIFT, normal, false, mac_opts),
+            translate_key(Key::Char('d'), CMD, normal, false, mac_opts),
             KeyAction::SplitRight
         );
         assert_eq!(
@@ -1160,12 +1326,74 @@ mod tests {
             KeyAction::SplitRight
         );
         assert_eq!(
-            translate_key(Key::Left, CTRL_SHIFT, normal, false, mac_opts),
+            translate_key(Key::Left, CMD_ALT, normal, false, mac_opts),
             KeyAction::FocusLeftPane
         );
         assert_eq!(
-            translate_key(Key::Right, CTRL_SHIFT, alt_screen, false, mac_opts),
+            translate_key(Key::Right, CMD_ALT, alt_screen, false, mac_opts),
             KeyAction::FocusRightPane
+        );
+        assert_eq!(
+            translate_key(Key::Char('['), CMD, normal, false, mac_opts),
+            KeyAction::FocusLeftPane
+        );
+        assert_eq!(
+            translate_key(Key::Char(']'), CMD, alt_screen, false, mac_opts),
+            KeyAction::FocusRightPane
+        );
+
+        // Linux (standard Mac keyboard) profile: Ctrl+Shift+E / Cmd+Shift+E split, Ctrl+Shift+Left/Right focus panes.
+        assert_eq!(
+            translate_key(Key::Char('e'), CTRL_SHIFT, normal, false, linux_mac_kb_opts),
+            KeyAction::SplitRight
+        );
+        assert_eq!(
+            translate_key(Key::Char('E'), CMD_SHIFT, normal, false, linux_mac_kb_opts),
+            KeyAction::SplitRight
+        );
+        assert_eq!(
+            translate_key(Key::Left, CTRL_SHIFT, normal, false, linux_mac_kb_opts),
+            KeyAction::FocusLeftPane
+        );
+        assert_eq!(
+            translate_key(Key::Right, CTRL_SHIFT, alt_screen, false, linux_mac_kb_opts),
+            KeyAction::FocusRightPane
+        );
+        assert_eq!(
+            translate_key(Key::Char('T'), CTRL_SHIFT, normal, false, linux_mac_kb_opts),
+            KeyAction::NewTab
+        );
+        assert_eq!(
+            translate_key(Key::Char('W'), CTRL_SHIFT, normal, false, linux_mac_kb_opts),
+            KeyAction::CloseTab
+        );
+        assert_eq!(
+            translate_key(Key::Char('c'), CMD, normal, false, linux_mac_kb_opts),
+            bytes(b"\x03")
+        );
+        assert_eq!(
+            translate_key(Key::Left, SHIFT, normal, false, linux_mac_kb_opts),
+            KeyAction::PrevTab
+        );
+        assert_eq!(
+            translate_key(Key::Right, SHIFT, alt_screen, false, linux_mac_kb_opts),
+            KeyAction::NextTab
+        );
+        assert_eq!(
+            translate_key(Key::Up, SHIFT, normal, false, linux_mac_kb_opts),
+            KeyAction::ScrollLines(1)
+        );
+        assert_eq!(
+            translate_key(Key::Down, SHIFT, normal, false, linux_mac_kb_opts),
+            KeyAction::ScrollLines(-1)
+        );
+        assert_eq!(
+            translate_key(Key::Up, SHIFT, alt_screen, false, linux_mac_kb_opts),
+            bytes(b"\x1b[1;2A")
+        );
+        assert_eq!(
+            translate_key(Key::Down, SHIFT, alt_screen, false, linux_mac_kb_opts),
+            bytes(b"\x1b[1;2B")
         );
 
         // LinuxSwapped profile: physical Ctrl+Shift (CMD_SHIFT) and physical Super+Shift (CTRL_SHIFT).
