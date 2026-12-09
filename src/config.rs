@@ -212,6 +212,7 @@ pub struct Config {
     pub show_menu_bar_icon: bool,
     pub restore_session: bool,
     pub restore_ssh_sessions: bool,
+    pub notifications: bool,
     pub onboarding_completed: bool,
 }
 
@@ -235,6 +236,7 @@ impl Default for Config {
             show_menu_bar_icon: false,
             restore_session: true,
             restore_ssh_sessions: true,
+            notifications: true,
             onboarding_completed: false,
         }
     }
@@ -503,6 +505,7 @@ hide_on_focus_loss = false
             show_menu_bar_icon: true,
             restore_session: false,
             restore_ssh_sessions: false,
+            notifications: false,
             onboarding_completed: true,
         };
         cfg.save_to(&path).expect("save config");

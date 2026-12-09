@@ -153,6 +153,7 @@ pub enum KeyAction {
     Copy,
     Paste,
     ClearScrollback,
+    OpenSearch,
     HideWindow,
     FontSizeIncrease,
     FontSizeDecrease,
@@ -270,6 +271,7 @@ fn translate_macos_shortcut(
                     }
                 }
                 Key::Char('v' | 'V') => Some(KeyAction::Paste),
+                Key::Char('f' | 'F') => Some(KeyAction::OpenSearch),
                 Key::Char('k' | 'K') => Some(KeyAction::ClearScrollback),
                 Key::Char('=' | '+') => Some(KeyAction::FontSizeIncrease),
                 Key::Char('-') => Some(KeyAction::FontSizeDecrease),
@@ -343,6 +345,7 @@ fn translate_linux_mac_kb_shortcut(
                     }
                 }
                 Key::Char('v' | 'V') => Some(KeyAction::Paste),
+                Key::Char('f' | 'F') => Some(KeyAction::OpenSearch),
                 Key::Char('k' | 'K') => Some(KeyAction::ClearScrollback),
                 Key::Char('=' | '+') => Some(KeyAction::FontSizeIncrease),
                 Key::Char('-') => Some(KeyAction::FontSizeDecrease),
@@ -359,6 +362,7 @@ fn translate_linux_mac_kb_shortcut(
             Key::Char('w' | 'W') => Some(KeyAction::CloseTab),
             Key::Char('c' | 'C') => Some(KeyAction::Copy),
             Key::Char('v' | 'V') => Some(KeyAction::Paste),
+            Key::Char('f' | 'F') => Some(KeyAction::OpenSearch),
             Key::Char('k' | 'K') => Some(KeyAction::ClearScrollback),
             Key::Char('=' | '+') => Some(KeyAction::FontSizeIncrease),
             _ => None,
@@ -373,6 +377,7 @@ fn translate_linux_mac_kb_shortcut(
                 Key::Char('w' | 'W') => Some(KeyAction::CloseTab),
                 Key::Char('c' | 'C') => Some(KeyAction::Copy),
                 Key::Char('v' | 'V') => Some(KeyAction::Paste),
+                Key::Char('f' | 'F') => Some(KeyAction::OpenSearch),
                 Key::Char('k' | 'K') => Some(KeyAction::ClearScrollback),
                 Key::Left => Some(KeyAction::FocusLeftPane),
                 Key::Right => Some(KeyAction::FocusRightPane),
@@ -414,6 +419,7 @@ fn translate_linux_swapped_shortcut(
                 Key::Char('w' | 'W') => Some(KeyAction::CloseTab),
                 Key::Char('c' | 'C') => Some(KeyAction::Copy),
                 Key::Char('v' | 'V') => Some(KeyAction::Paste),
+                Key::Char('f' | 'F') => Some(KeyAction::OpenSearch),
                 Key::Char('k' | 'K') => Some(KeyAction::ClearScrollback),
                 Key::Char('=' | '+') => Some(KeyAction::FontSizeIncrease),
                 Key::Char(',') => Some(KeyAction::OpenSettings),
@@ -426,6 +432,7 @@ fn translate_linux_swapped_shortcut(
         match key {
             Key::Char('c' | 'C') if has_selection => return Some(KeyAction::Copy),
             Key::Char('v' | 'V') => return Some(KeyAction::Paste),
+            Key::Char('f' | 'F') => return Some(KeyAction::OpenSearch),
             Key::Char('=' | '+') => return Some(KeyAction::FontSizeIncrease),
             Key::Char('-') => return Some(KeyAction::FontSizeDecrease),
             Key::Char('0') => return Some(KeyAction::FontSizeReset),
@@ -1412,6 +1419,42 @@ mod tests {
         assert_eq!(
             translate_key(Key::Right, CMD_SHIFT, alt_screen, false, linux_opts),
             KeyAction::FocusRightPane
+        );
+    }
+
+    #[test]
+    fn search_shortcut_across_profiles() {
+        let normal = TermKeyMode::default();
+        let mac_opts = KeymapOptions::default();
+        let linux_opts = KeymapOptions {
+            keymap_profile: KeymapProfile::Linux,
+            ..KeymapOptions::default()
+        };
+        let swapped_opts = KeymapOptions {
+            keymap_profile: KeymapProfile::LinuxSwapped,
+            ..KeymapOptions::default()
+        };
+
+        assert_eq!(
+            translate_key(Key::Char('f'), CMD, normal, false, mac_opts),
+            KeyAction::OpenSearch
+        );
+        assert_eq!(
+            translate_key(Key::Char('f'), CMD, normal, false, linux_opts),
+            KeyAction::OpenSearch
+        );
+        assert_eq!(
+            translate_key(Key::Char('F'), CTRL_SHIFT, normal, false, linux_opts),
+            KeyAction::OpenSearch
+        );
+        // Physical Ctrl+Shift+F and Ctrl+F (arriving as CMD_SHIFT / CMD under macOS swap) open search.
+        assert_eq!(
+            translate_key(Key::Char('F'), CMD_SHIFT, normal, false, swapped_opts),
+            KeyAction::OpenSearch
+        );
+        assert_eq!(
+            translate_key(Key::Char('f'), CMD, normal, false, swapped_opts),
+            KeyAction::OpenSearch
         );
     }
 }

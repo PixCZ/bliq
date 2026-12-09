@@ -64,6 +64,9 @@ The name **bliq** (pronounced /blɪk/, like *blick*, rhyming with *click*) comes
 - **macOS Secure Input workaround ("Safe Mode")**: the built-in live-configurable global hotkey (default `F12`) can run alongside a system-level trigger via the `bliq toggle` IPC command (`$TMPDIR/bliq-$USER.sock`, < 1 ms via the GCD main queue) with automatic double-trigger deduplication (450 ms window). In **Settings → Hotkey**, you can install a native macOS Quick Action in one click and verify each setup step live.
 - **Lazy standalone Settings window (`Cmd+,`)**: the main terminal runs in pure `winit` + `wgpu` Metal with zero GUI overhead; opening Settings lazily spawns a separate GPU window using `egui` (`General` + `Hotkey`) and drops it from memory as soon as it is closed.
 - **Session restore (`~/.config/bliq/session.toml`)**: persists open tabs (including 50/50 side-by-side splits), current working directories (`proc_pidinfo`), full scrollback history with colors (LZ4 files in `~/.config/bliq/scrollback/`, newest 10 MiB per pane, saved on quit, logout, shutdown and `SIGTERM`), and active `ssh` sessions for automatic reconnection after restart.
+- **Scrollback search & clickable links**: case-insensitive search (`Cmd+F` / `Ctrl+Shift+F`) across both active screen, in-memory history, and LZ4 cold scrollback on disk; `Cmd+click` (or `Ctrl+click` in `linux_swapped`) highlights and opens plain-text URLs and OSC 8 hyperlinks in the default browser.
+- **Bell & OSC 9 / OSC 777 notifications**: background tabs show a `🔔` badge when a bell or notification fires; when bliq is hidden or unfocused (and the Mac is unlocked), macOS notifications are delivered respectfully honoring Focus / Do Not Disturb.
+- **Close confirmation & IME input**: asks before closing a tab or pane with a running foreground process (`ssh`, `vim`, builds), and supports macOS dead-key composition and system IMEs.
 - **Low RAM footprint**: keeps only the active screen and the last `2000` lines per tab in memory; older scrollback is compressed in 256-line chunks with **LZ4** into an immediately unlinked temporary file in `$TMPDIR` with a 4-chunk LRU cache. When hidden, the window generates zero GPU load.
 
 ## Keyboard Shortcuts
@@ -85,6 +88,8 @@ Windows/Cmd key.
 | Paste                   | `Cmd+V`                                              | `Cmd+V`, `Ctrl+Shift+V`                          | `Ctrl+V`, `Ctrl+Shift+V`                |
 | Paste last selection    | menu: Paste Selection (middle-click optional)        | middle-click, menu: Paste Selection              | middle-click, menu: Paste Selection     |
 | Clear scrollback        | `Cmd+K`                                              | `Cmd+K`, `Ctrl+Shift+K`                          | `Ctrl+Shift+K`                          |
+| Find in scrollback      | `Cmd+F`                                              | `Cmd+F`, `Ctrl+Shift+F`                          | `Ctrl+F`, `Ctrl+Shift+F`                |
+| Open URL / link         | `Cmd+click`                                          | `Cmd+click`                                      | `Ctrl+click`                            |
 | Scroll by page          | `Cmd+PageUp/PageDown`, `Shift+PageUp/PageDown`       | `Shift+PageUp/PageDown`                          | `Shift+PageUp/PageDown`                 |
 | Scroll by line          | `Cmd+↑/↓`, mouse wheel                               | `Shift+↑/↓`, mouse wheel                         | `Shift+↑/↓`, mouse wheel                |
 | Font size + / − / reset | `Cmd+=` / `Cmd+-` / `Cmd+0`                          | `Cmd+=` / `Cmd+-` / `Cmd+0`                      | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`          |

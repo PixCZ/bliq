@@ -3,8 +3,10 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{
@@ -12,18 +14,21 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApp, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBitmapImageRep,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApp,
+    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBitmapImageRep,
     NSDeviceRGBColorSpace, NSEvent, NSFloatingWindowLevel, NSFont, NSFontManager, NSFontPanel,
     NSFontTraitMask, NSFontWeightRegular, NSGraphicsContext, NSImage, NSImageSymbolConfiguration,
-    NSMenu, NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel,
-    NSRunningApplication, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask, NSWorkspace,
+    NSMenu, NSModalResponse, NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString,
+    NSPopUpMenuWindowLevel, NSRunningApplication, NSScreen, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLBookmarkCreationOptions, NSURLPathKey,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::menu::ContextMenu;
+
+use crate::terminal::MouseRescueChoice;
 
 const MIN_HEIGHT_RATIO: f32 = 0.15;
 const MAX_HEIGHT_RATIO: f32 = 1.0;
@@ -38,6 +43,7 @@ const MENU_SYMBOLS: &[(&str, &str)] = &[
     ("Paste", "doc.on.clipboard"),
     ("Paste Selection", "text.insert"),
     ("Clear Scrollback", "eraser"),
+    ("Find…", "magnifyingglass"),
     ("New Tab", "plus.square.on.square"),
     ("Split Pane", "rectangle.split.2x1"),
     ("Close Pane", "xmark.rectangle"),
@@ -596,6 +602,51 @@ pub fn elapsed_since_show() -> Option<Duration> {
     })
 }
 
+/// Presents a native `NSAlert` sheet attached to the Quake window asking whether to disable stuck
+/// terminal mouse reporting. Returns `false` if no window is available or a sheet is already open.
+pub fn show_mouse_rescue_sheet(on_response: impl FnOnce(MouseRescueChoice) + 'static) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    QUAKE_WINDOW.with(|slot| {
+        let Some(win) = slot.get() else {
+            return false;
+        };
+        if win.window.attachedSheet().is_some() {
+            return false;
+        }
+
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Informational);
+        alert.setMessageText(&NSString::from_str(
+            "Mouse reporting appears to be stuck",
+        ));
+        alert.setInformativeText(&NSString::from_str(
+            "Mouse clicks and scrolling are being sent as escape sequences to the shell, usually because a previous program exited unexpectedly.",
+        ));
+        alert.addButtonWithTitle(&NSString::from_str("Disable Mouse Mode"));
+        let keep_btn = alert.addButtonWithTitle(&NSString::from_str("Keep Enabled"));
+        keep_btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+
+        let callback = Cell::new(Some(on_response));
+        let handler = RcBlock::new(move |response: NSModalResponse| {
+            let choice = if response == NSAlertFirstButtonReturn {
+                MouseRescueChoice::Disable
+            } else if response == NSAlertSecondButtonReturn {
+                MouseRescueChoice::KeepEnabled
+            } else {
+                MouseRescueChoice::Cancelled
+            };
+            if let Some(cb) = callback.take() {
+                cb(choice);
+            }
+        });
+
+        alert.beginSheetModalForWindow_completionHandler(&win.window, Some(&handler));
+        true
+    })
+}
+
 /// Manages the native `NSWindow` for the Quake drop-down overlay on macOS.
 ///
 /// Uses lock-free `Cell`s (and non-panicking `try_borrow_mut` strictly outside AppKit calls)
@@ -698,6 +749,9 @@ impl MacQuakeWindow {
             .ok()
             .and_then(|mut slot| slot.take());
 
+        if let Some(sheet) = self.window.attachedSheet() {
+            self.window.endSheet(&sheet);
+        }
         self.window.orderOut(None);
         // Hiding always ends window mode (after `orderOut`, so the restyle is never on screen),
         // so the next show is the drop-down again.
@@ -899,6 +953,30 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     }
     let s = std::str::from_utf8(path_bytes).ok()?;
     Some(PathBuf::from(s))
+}
+
+/// Returns the basename of the non-shell foreground process running on this PTY, if any.
+/// Falls back to `"running process"` when a foreground process group exists but `argv` cannot
+/// be read (for example `sudo` / root-owned processes).
+pub fn foreground_process_name(pty_master_fd: i32, shell_pid: u32) -> Option<String> {
+    if pty_master_fd < 0 {
+        return None;
+    }
+    // SAFETY: `pty_master_fd` is an open PTY master file descriptor owned by the live tab.
+    let fg_pgrp = unsafe { libc::tcgetpgrp(pty_master_fd) };
+    if fg_pgrp <= 0 || u32::try_from(fg_pgrp).ok() == Some(shell_pid) {
+        return None;
+    }
+
+    let name = process_argv(fg_pgrp)
+        .and_then(|argv| {
+            let bin = argv.first()?;
+            let base = Path::new(bin).file_name()?.to_str()?;
+            let clean: String = base.chars().filter(|c| !c.is_control()).collect();
+            (!clean.is_empty()).then_some(clean)
+        })
+        .unwrap_or_else(|| "running process".to_owned());
+    Some(name)
 }
 
 /// Inspects the PTY foreground process group and returns its `argv` if it is `ssh` without control chars.
@@ -1343,6 +1421,92 @@ fn file_url(path: &Path) -> Option<Retained<NSURL>> {
     Some(NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?)))
 }
 
+/// Opens an `http://`, `https://`, or `mailto:` URL in the user's default handler.
+pub fn open_url(uri: &str) -> bool {
+    let Some(url) = NSURL::URLWithString(&NSString::from_str(uri)) else {
+        return false;
+    };
+    NSWorkspace::sharedWorkspace().openURL(&url)
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> *const c_void;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFBooleanGetValue(boolean: *const c_void) -> bool;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFRelease(cf: *const c_void);
+}
+
+unsafe fn cf_dict_bool(dict: *const c_void, key: &str) -> Option<bool> {
+    let ns_key = NSString::from_str(key);
+    let key_ptr = std::ptr::from_ref(&*ns_key).cast::<c_void>();
+    // SAFETY: Caller guarantees `dict` is a valid non-null `CFDictionaryRef`, and `key_ptr`
+    // points to a live toll-free bridged `NSString` (`CFStringRef`).
+    let val = unsafe { CFDictionaryGetValue(dict, key_ptr) };
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: `val` is a non-null `CFTypeRef` borrowed from `dict`; we check `CFGetTypeID`
+    // matches `CFBooleanGetTypeID()` before calling `CFBooleanGetValue`.
+    unsafe {
+        if CFGetTypeID(val) == CFBooleanGetTypeID() {
+            Some(CFBooleanGetValue(val))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns `true` when the macOS session is locked or not active on the console.
+pub fn is_screen_locked() -> bool {
+    // SAFETY: `CGSessionCopyCurrentDictionary` takes no parameters and returns either null or
+    // a newly retained `CFDictionaryRef` that we release with `CFRelease` below.
+    let dict = unsafe { CGSessionCopyCurrentDictionary() };
+    if dict.is_null() {
+        return true;
+    }
+    // SAFETY: `dict` is a valid non-null `CFDictionaryRef` owned by this function.
+    let locked = unsafe { cf_dict_bool(dict, "CGSSessionScreenIsLocked") };
+    // SAFETY: `dict` is a valid non-null `CFDictionaryRef` owned by this function.
+    let on_console = unsafe { cf_dict_bool(dict, "kCGSSessionOnConsoleKey") };
+    // SAFETY: `dict` was returned by `CGSessionCopyCurrentDictionary` (Create/Copy rule).
+    unsafe { CFRelease(dict) };
+
+    locked == Some(true) || on_console == Some(false)
+}
+
+/// Delivers a macOS Notification Center notification unless the session is locked.
+/// Respects Focus / Do Not Disturb natively (never bypasses via `NSBeep()`).
+pub fn send_notification(title: &str, subtitle: Option<&str>, body: &str) {
+    if is_screen_locked() {
+        return;
+    }
+    let body = body.to_owned();
+    let title = title.to_owned();
+    let subtitle = subtitle.unwrap_or("").to_owned();
+    std::thread::spawn(move || {
+        const SCRIPT: &str = r#"on run argv
+  if (count of argv) >= 3 and (item 3 of argv) is not "" then
+    display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv) sound name "default"
+  else
+    display notification (item 1 of argv) with title (item 2 of argv) sound name "default"
+  end if
+end run"#;
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", SCRIPT, &body, &title, &subtitle])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
+}
+
 /// Opens macOS System Settings directly on Keyboard Shortcuts.
 pub fn open_keyboard_shortcuts_settings() {
     let _ = std::process::Command::new("/usr/bin/open")
@@ -1619,5 +1783,10 @@ mod tests {
         assert!(!parse_ctrl_cmd_modifier_swap(
             r#"{ "AppleLanguages" = ( "en-US" ); }"#
         ));
+    }
+
+    #[test]
+    fn screen_lock_check_resolves_session_dictionary() {
+        let _locked = is_screen_locked();
     }
 }

@@ -634,15 +634,17 @@ mod tests {
             assert!(g.size_px[0] > 0.0);
         }
 
-        let g_emoji = atlas
-            .get_or_insert(GlyphKey {
-                ch: '🚀',
-                bold: false,
-                italic: false,
-            })
-            .expect("emoji should rasterize");
-        assert!(g_emoji.size_px[0] > 0.0);
-        assert!(g_emoji.is_color);
+        for emoji in ['🚀', '🔔'] {
+            let g_emoji = atlas
+                .get_or_insert(GlyphKey {
+                    ch: emoji,
+                    bold: false,
+                    italic: false,
+                })
+                .expect("emoji should rasterize");
+            assert!(g_emoji.size_px[0] > 0.0);
+            assert!(g_emoji.is_color);
+        }
 
         let space = atlas.get_or_insert(GlyphKey {
             ch: ' ',
@@ -652,7 +654,7 @@ mod tests {
         assert!(space.is_none());
 
         let uploads = atlas.take_uploads();
-        assert_eq!(uploads.len(), 5);
+        assert_eq!(uploads.len(), 6);
         for upload in uploads {
             assert!(upload.rgba.iter().any(|&b| b != 0));
         }

@@ -228,6 +228,51 @@ impl ColdScrollback {
         self.cache.last()?.1.get(line_in_chunk)
     }
 
+    /// Visits cold scrollback lines from newest (`total_lines() - 1`) down to oldest (`0`)
+    /// without disturbing file cursors or the LRU chunk cache. Stops early if `visit` returns
+    /// `false`.
+    pub fn for_each_line_text_rev(&self, mut visit: impl FnMut(usize, &str) -> bool) {
+        let spilled = self.spilled_lines();
+        for (i, line) in self.pending.iter().enumerate().rev() {
+            if !visit(spilled + i, &line.text) {
+                return;
+            }
+        }
+
+        let mut compressed = Vec::new();
+        let prev_len = self.prev_chunks.len();
+        let total_chunks = prev_len + self.curr_chunks.len();
+        for chunk_idx in (0..total_chunks).rev() {
+            let base_idx = chunk_idx * CHUNK_SIZE;
+            if let Some((_, cached)) = self.cache.iter().find(|(id, _)| *id == chunk_idx) {
+                for (i, line) in cached.iter().enumerate().rev() {
+                    if !visit(base_idx + i, &line.text) {
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            let (file, meta) = if chunk_idx < prev_len {
+                let (Some(file), Some(meta)) =
+                    (&self.prev_file, self.prev_chunks.get(chunk_idx).copied())
+                else {
+                    continue;
+                };
+                (file, meta)
+            } else {
+                let Some(meta) = self.curr_chunks.get(chunk_idx - prev_len).copied() else {
+                    continue;
+                };
+                (&self.curr_file, meta)
+            };
+
+            if !visit_compressed_chunk(file, meta, &mut compressed, base_idx, &mut visit) {
+                return;
+            }
+        }
+    }
+
     /// Drops all stored chunks, pending lines, and cached pages, truncating the backing file.
     pub fn clear(&mut self) {
         self.prev_file = None;
@@ -267,6 +312,16 @@ impl ColdScrollback {
     /// are; only a partial chunk is decoded, because every spilled chunk must hold `CHUNK_SIZE`
     /// lines for `get_line` to find them.
     pub fn load_saved(&mut self, path: &Path) -> io::Result<()> {
+        self.load_saved_with_tail(path, 0).map(|_| ())
+    }
+
+    /// Loads a saved scrollback file into `self`, returning up to the last `tail_count` lines so
+    /// the caller can replay them directly onto the visible terminal screen.
+    pub fn load_saved_with_tail(
+        &mut self,
+        path: &Path,
+        tail_count: usize,
+    ) -> io::Result<Vec<StoredLine>> {
         let mut data = Vec::new();
         File::open(path)?
             .take(MAX_LOAD_BYTES + 1)
@@ -277,25 +332,52 @@ impl ColdScrollback {
         let mut buf = data
             .strip_prefix(SAVED_MAGIC)
             .ok_or_else(|| invalid_data("not a bliq scrollback file"))?;
+
+        let mut chunks: Vec<(usize, &[u8])> = Vec::new();
+        let mut total_lines = 0usize;
         while !buf.is_empty() {
             let (Some(line_count), Some(len)) = (read_u32(&mut buf), read_u32(&mut buf)) else {
                 return Err(invalid_data("truncated scrollback file"));
             };
             let chunk = take_bytes(&mut buf, len as usize)
                 .ok_or_else(|| invalid_data("truncated scrollback file"))?;
-            if line_count as usize == CHUNK_SIZE && self.pending.is_empty() {
+            let line_count = line_count as usize;
+            total_lines = total_lines.saturating_add(line_count);
+            chunks.push((line_count, chunk));
+        }
+
+        let keep_in_cold = total_lines.saturating_sub(tail_count);
+        let mut seen = 0usize;
+        let mut tail = Vec::with_capacity(tail_count.min(total_lines));
+
+        for (line_count, chunk) in chunks {
+            if seen.saturating_add(line_count) <= keep_in_cold
+                && line_count == CHUNK_SIZE
+                && self.pending.is_empty()
+            {
                 // Decoded only to validate; the compressed bytes are reused as they are.
                 if decompress_chunk(chunk)?.len() != CHUNK_SIZE {
                     return Err(invalid_data("scrollback chunk line count mismatch"));
                 }
                 self.append_chunk(chunk, CHUNK_SIZE)?;
             } else {
-                for line in decompress_chunk(chunk)? {
-                    self.push_line(line)?;
+                let lines = decompress_chunk(chunk)?;
+                if lines.len() != line_count {
+                    return Err(invalid_data("scrollback chunk line count mismatch"));
+                }
+                let cold_take = keep_in_cold.saturating_sub(seen).min(lines.len());
+                for (idx, line) in lines.into_iter().enumerate() {
+                    if idx < cold_take {
+                        self.push_line(line)?;
+                    } else {
+                        tail.push(line);
+                    }
                 }
             }
+            seen = seen.saturating_add(line_count);
         }
-        Ok(())
+
+        Ok(tail)
     }
 
     /// Returns total bytes occupied by compressed chunks on disk.
@@ -433,6 +515,59 @@ impl ScrollbackSnapshot {
         }
         crate::config::write_private_file(path, &out)
     }
+
+    /// Visits lines in this snapshot from newest to oldest without blocking the live terminal.
+    /// Stops early if `visit` returns `false`.
+    pub fn for_each_line_text_rev(&self, mut visit: impl FnMut(usize, &str) -> bool) {
+        let spilled: usize = self
+            .segments
+            .iter()
+            .map(|(_, chunks)| chunks.len() * CHUNK_SIZE)
+            .sum();
+        for (i, line) in self.tail.iter().enumerate().rev() {
+            if !visit(spilled + i, &line.text) {
+                return;
+            }
+        }
+
+        let mut compressed = Vec::new();
+        let mut seg_end = spilled;
+        for (file, chunks) in self.segments.iter().rev() {
+            let seg_base = seg_end.saturating_sub(chunks.len() * CHUNK_SIZE);
+            for (c_idx, &meta) in chunks.iter().enumerate().rev() {
+                let base_idx = seg_base + c_idx * CHUNK_SIZE;
+                if !visit_compressed_chunk(file, meta, &mut compressed, base_idx, &mut visit) {
+                    return;
+                }
+            }
+            seg_end = seg_base;
+        }
+    }
+}
+
+fn visit_compressed_chunk(
+    file: &File,
+    meta: ChunkMeta,
+    compressed: &mut Vec<u8>,
+    base_idx: usize,
+    visit: &mut impl FnMut(usize, &str) -> bool,
+) -> bool {
+    compressed.resize(meta.compressed_len as usize, 0);
+    if file.read_exact_at(compressed, meta.offset).is_err() || raw_chunk_len(compressed).is_err() {
+        return true;
+    }
+    let Ok(raw) = lz4_flex::decompress_size_prepended(compressed) else {
+        return true;
+    };
+    let Some(texts) = extract_chunk_texts(&raw) else {
+        return true;
+    };
+    for (i, text) in texts.into_iter().enumerate().rev() {
+        if !visit(base_idx + i, text) {
+            return false;
+        }
+    }
+    true
 }
 
 fn invalid_data(msg: &'static str) -> io::Error {
@@ -567,6 +702,30 @@ fn decode_chunk(mut data: &[u8]) -> Option<Vec<StoredLine>> {
     }
 
     Some(lines)
+}
+
+fn extract_chunk_texts(mut data: &[u8]) -> Option<Vec<&str>> {
+    let line_count = read_u32(&mut data)? as usize;
+    let mut texts = Vec::with_capacity(line_count.min(CHUNK_SIZE));
+
+    for _ in 0..line_count {
+        let _wrapped = read_u8(&mut data)?;
+        let text_len = read_u32(&mut data)? as usize;
+        let text_bytes = take_bytes(&mut data, text_len)?;
+        let text = std::str::from_utf8(text_bytes).ok()?;
+        texts.push(text);
+
+        let runs_len = read_u32(&mut data)? as usize;
+        for _ in 0..runs_len {
+            let _byte_len = read_u32(&mut data)?;
+            let _flags = read_u8(&mut data)?;
+            let color_tags = read_u8(&mut data)?;
+            read_stored_color(&mut data, color_tags & 0x0f)?;
+            read_stored_color(&mut data, (color_tags >> 4) & 0x0f)?;
+        }
+    }
+
+    data.is_empty().then_some(texts)
 }
 
 fn take_bytes<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -855,6 +1014,142 @@ mod tests {
         assert!(ColdScrollback::new().unwrap().load_saved(&path).is_err());
         std::fs::write(&path, b"NOTBLIQ!").unwrap();
         assert!(ColdScrollback::new().unwrap().load_saved(&path).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reverse_text_scan_covers_pending_and_rotated_chunks_without_mutating_cache() {
+        let mut sb = ColdScrollback::with_limits(10 * 1024 * 1024, CHUNK_SIZE * 2).unwrap();
+        let total = CHUNK_SIZE * 3 + 12; // 780 lines -> prev has [512..768), curr empty + 12 pending
+        for i in 0..total {
+            sb.push_line(sample_line(i)).unwrap();
+        }
+        // Populate cache with one chunk to cover the cached branch too.
+        let _ = sb.get_line(5);
+        let cache_snapshot: Vec<usize> = sb.cache.iter().map(|(id, _)| *id).collect();
+
+        let mut visited = Vec::new();
+        sb.for_each_line_text_rev(|idx, text| {
+            visited.push((idx, text.to_owned()));
+            true
+        });
+
+        let expected_len = CHUNK_SIZE + 12;
+        assert_eq!(visited.len(), expected_len);
+        for (pos, (idx, text)) in visited.iter().enumerate() {
+            let expected_idx = expected_len - 1 - pos;
+            assert_eq!(*idx, expected_idx);
+            let expected_line = sample_line(CHUNK_SIZE * 2 + expected_idx);
+            assert_eq!(text, &expected_line.text);
+        }
+
+        // Early stop works and cache was untouched.
+        let mut count = 0usize;
+        sb.for_each_line_text_rev(|_, _| {
+            count += 1;
+            count < 5
+        });
+        assert_eq!(count, 5);
+        assert_eq!(
+            sb.cache.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            cache_snapshot
+        );
+
+        // Snapshot reverse scan produces the identical sequence across prev + curr + pending.
+        let mut sb2 = ColdScrollback::with_limits(10 * 1024 * 1024, CHUNK_SIZE * 4).unwrap();
+        for i in 0..(CHUNK_SIZE * 2 + 7) {
+            sb2.push_line(sample_line(i)).unwrap();
+        }
+        let mut live_visited = Vec::new();
+        sb2.for_each_line_text_rev(|idx, text| {
+            live_visited.push((idx, text.to_owned()));
+            true
+        });
+        let snap = sb2.snapshot(Vec::new()).unwrap();
+        let mut snap_visited = Vec::new();
+        snap.for_each_line_text_rev(|idx, text| {
+            snap_visited.push((idx, text.to_owned()));
+            true
+        });
+        assert_eq!(snap_visited, live_visited);
+    }
+
+    #[test]
+    fn load_saved_with_tail_splits_cold_and_tail_across_chunk_boundaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "bliq-scrollback-tail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) Total lines fewer than tail_count -> cold stays empty, all lines returned in tail.
+        let small_path = dir.join("small.lz4");
+        let small_sb = ColdScrollback::new().unwrap();
+        let small_lines: Vec<StoredLine> = (0..5).map(sample_line).collect();
+        small_sb
+            .snapshot(small_lines.clone())
+            .unwrap()
+            .write_to(&small_path, u64::MAX)
+            .unwrap();
+
+        let mut loaded_small = ColdScrollback::new().unwrap();
+        let tail_small = loaded_small.load_saved_with_tail(&small_path, 20).unwrap();
+        assert_eq!(loaded_small.total_lines(), 0);
+        assert_eq!(tail_small, small_lines);
+
+        // 2) Tail crosses a CHUNK_SIZE boundary (CHUNK_SIZE + 5 lines, tail_count = 20).
+        let cross_path = dir.join("cross.lz4");
+        let cross_total = CHUNK_SIZE + 5;
+        let mut cross_sb = ColdScrollback::new().unwrap();
+        for i in 0..CHUNK_SIZE {
+            cross_sb.push_line(sample_line(i)).unwrap();
+        }
+        let cross_newer: Vec<StoredLine> = (CHUNK_SIZE..cross_total).map(sample_line).collect();
+        cross_sb
+            .snapshot(cross_newer)
+            .unwrap()
+            .write_to(&cross_path, u64::MAX)
+            .unwrap();
+
+        let mut loaded_cross = ColdScrollback::new().unwrap();
+        let tail_cross = loaded_cross.load_saved_with_tail(&cross_path, 20).unwrap();
+        assert_eq!(loaded_cross.total_lines(), cross_total - 20);
+        assert_eq!(tail_cross.len(), 20);
+        for i in 0..loaded_cross.total_lines() {
+            assert_eq!(loaded_cross.get_line(i), Some(&sample_line(i)), "cold {i}");
+        }
+        for (j, line) in tail_cross.iter().enumerate() {
+            assert_eq!(line, &sample_line(cross_total - 20 + j), "tail {j}");
+        }
+
+        // 3) Exact multiple of CHUNK_SIZE (2 * CHUNK_SIZE lines, tail_count = 10):
+        // first chunk stays compressed in cold, second chunk splits cleanly.
+        let exact_path = dir.join("exact.lz4");
+        let exact_total = 2 * CHUNK_SIZE;
+        let mut exact_sb = ColdScrollback::new().unwrap();
+        for i in 0..exact_total {
+            exact_sb.push_line(sample_line(i)).unwrap();
+        }
+        exact_sb
+            .snapshot(Vec::new())
+            .unwrap()
+            .write_to(&exact_path, u64::MAX)
+            .unwrap();
+
+        let mut loaded_exact = ColdScrollback::new().unwrap();
+        let tail_exact = loaded_exact.load_saved_with_tail(&exact_path, 10).unwrap();
+        assert_eq!(loaded_exact.total_lines(), exact_total - 10);
+        assert_eq!(tail_exact.len(), 10);
+        for i in 0..loaded_exact.total_lines() {
+            assert_eq!(loaded_exact.get_line(i), Some(&sample_line(i)), "cold {i}");
+        }
+        for (j, line) in tail_exact.iter().enumerate() {
+            assert_eq!(line, &sample_line(exact_total - 10 + j), "tail {j}");
+        }
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

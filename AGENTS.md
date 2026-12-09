@@ -33,7 +33,7 @@ Core invariants:
 | ----------------------------- | --------------------------------------------------------------------------- |
 | `src/main.rs`                 | CLI dispatch (`toggle`, `show`, `hide`, `new-tab`, `--hidden`, `--version`) |
 | `src/lib.rs`                  | Crate module exports                                                        |
-| `src/app.rs`                  | `winit` event loop, input handling, tab bar, and window/Settings lifecycle  |
+| `src/app/`                    | `winit` event loop, input, mouse/URLs, search overlay, and GPU renderer     |
 | `src/gpu.rs`                  | `wgpu 30` Metal pipeline, WGSL shader, and instanced quad renderer          |
 | `src/glyphs.rs`               | Native CoreText + CoreGraphics rasterizer and 2048×2048 RGBA8 glyph atlas   |
 | `src/macos.rs`                | AppKit `NSWindow`, Quake positioning, `NSFontPanel`, Quick Action, `proc`   |

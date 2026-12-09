@@ -585,6 +585,10 @@ impl SettingsWindow {
 
                 ui.add_space(8.0);
                 ui.checkbox(&mut config.hide_on_focus_loss, "Hide on focus loss");
+                ui.checkbox(
+                    &mut config.notifications,
+                    "Notify on bell / OSC 9 when hidden",
+                );
                 if ui
                     .checkbox(&mut config.show_menu_bar_icon, "Show menu bar icon")
                     .changed()

@@ -20,10 +20,12 @@ use alacritty_terminal::term::{Term, TermMode, viewport_to_point};
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite, Pty};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use polling::{Event as PollEvent, Events, PollMode, Poller};
+use unicode_width::UnicodeWidthChar;
 
 use crate::config::{ColorPalette, ColorScheme, Config};
 use crate::scrollback::{
-    CHUNK_SIZE, CellStyle, ColdScrollback, RgbColor, StoredColor, StoredLine, StyleRun,
+    CHUNK_SIZE, CellStyle, ColdScrollback, RgbColor, ScrollbackSnapshot, StoredColor, StoredLine,
+    StyleRun,
 };
 use crate::session::{self, PaneScrollback, SavedSession, SavedTab};
 
@@ -36,6 +38,42 @@ const EIO_ERRNO: i32 = 5;
 const CLEAN_DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 pub const NEAR_BOTTOM_SNAP_LINES: usize = 5;
 const NEAR_BOTTOM_SNAP_GRACE: Duration = Duration::from_millis(500);
+pub const BELL_CLEAR_DELAY: Duration = Duration::from_secs(15);
+pub const MAX_SEARCH_MATCHES: usize = 10_000;
+const DISABLE_MOUSE_MODES_SEQ: &[u8] =
+    b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l";
+const MOUSE_PROBE_TTL: Duration = Duration::from_millis(500);
+const MOUSE_HIT_WINDOW: Duration = Duration::from_secs(3);
+const MAX_PENDING_PROBES: usize = 8;
+const MOUSE_STUCK_THRESHOLD: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseRescueChoice {
+    Disable,
+    KeepEnabled,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub global_line: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchResults {
+    pub matches: Vec<SearchMatch>,
+    pub truncated: bool,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedLink {
+    pub uri: String,
+    /// Viewport highlight spans: `(viewport_row, start_col, end_col_exclusive)`.
+    pub spans: Vec<(usize, usize, usize)>,
+}
 
 const fn rgb_from_triple([r, g, b]: [u8; 3]) -> RgbColor {
     RgbColor { r, g, b }
@@ -90,7 +128,17 @@ pub struct TabSummary {
     pub title: String,
     pub right_title: Option<String>,
     pub is_active: bool,
+    pub has_bell: bool,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalNotification {
+    pub title: String,
+    pub body: String,
+}
+
+/// Callback invoked from PTY/parser threads when a terminal bell or OSC notification fires.
+pub type NotifyCallback = Arc<dyn Fn(TerminalNotification) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotCursor {
@@ -217,6 +265,124 @@ fn cell_style(cell: &Cell, colors: &Colors) -> CellStyle {
     }
 }
 
+/// Appends an SGR reset + attribute sequence to `out` matching `style`.
+fn append_sgr(out: &mut Vec<u8>, style: CellStyle) {
+    let inverse = style.fg == StoredColor::DefaultBg || style.bg == StoredColor::DefaultFg;
+    let (eff_fg, eff_bg) = if inverse {
+        (style.bg, style.fg)
+    } else {
+        (style.fg, style.bg)
+    };
+    let dim_from_fg = matches!(eff_fg, StoredColor::DimAnsi(_));
+
+    out.extend_from_slice(b"\x1b[0");
+    if style.bold {
+        out.extend_from_slice(b";1");
+    }
+    if style.dim || dim_from_fg {
+        out.extend_from_slice(b";2");
+    }
+    if style.italic {
+        out.extend_from_slice(b";3");
+    }
+    if style.underline {
+        out.extend_from_slice(b";4");
+    }
+    if inverse {
+        out.extend_from_slice(b";7");
+    }
+    if style.strikeout {
+        out.extend_from_slice(b";9");
+    }
+
+    match eff_fg {
+        StoredColor::Default | StoredColor::DefaultFg | StoredColor::DefaultBg => {}
+        StoredColor::Ansi(idx) if idx < 8 => {
+            let _ = write!(out, ";{}", 30 + idx);
+        }
+        StoredColor::Ansi(idx) if idx < 16 => {
+            let _ = write!(out, ";{}", 90 + (idx - 8));
+        }
+        StoredColor::Ansi(_) => {}
+        StoredColor::DimAnsi(idx) => {
+            let _ = write!(out, ";{}", 30 + (idx & 7));
+        }
+        StoredColor::Rgb(RgbColor { r, g, b }) => {
+            let _ = write!(out, ";38;2;{r};{g};{b}");
+        }
+    }
+
+    match eff_bg {
+        StoredColor::Default | StoredColor::DefaultFg | StoredColor::DefaultBg => {}
+        StoredColor::Ansi(idx) if idx < 8 => {
+            let _ = write!(out, ";{}", 40 + idx);
+        }
+        StoredColor::Ansi(idx) if idx < 16 => {
+            let _ = write!(out, ";{}", 100 + (idx - 8));
+        }
+        StoredColor::Ansi(_) => {}
+        StoredColor::DimAnsi(idx) => {
+            let _ = write!(out, ";{}", 40 + (idx & 7));
+        }
+        StoredColor::Rgb(RgbColor { r, g, b }) => {
+            let _ = write!(out, ";48;2;{r};{g};{b}");
+        }
+    }
+
+    out.push(b'm');
+}
+
+/// Replays saved `StoredLine` rows into a fresh `Term` so restored tabs open on their last page.
+fn replay_stored_lines<T: EventListener>(term: &mut Term<T>, lines: &[StoredLine]) {
+    let mut buf = Vec::new();
+    let mut current_style = CellStyle::default();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let mut pos = 0usize;
+        for run in &line.runs {
+            let end = pos.saturating_add(run.byte_len as usize);
+            let Some(seg) = line.text.get(pos..end) else {
+                break;
+            };
+            pos = end;
+            if run.style != current_style {
+                append_sgr(&mut buf, run.style);
+                current_style = run.style;
+            }
+            // Strip control characters so tampered scrollback on disk cannot inject escapes.
+            if seg.chars().any(char::is_control) {
+                for ch in seg.chars() {
+                    if ch.is_control() {
+                        buf.push(b' ');
+                    } else {
+                        let mut tmp = [0u8; 4];
+                        buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                    }
+                }
+            } else {
+                buf.extend_from_slice(seg.as_bytes());
+            }
+        }
+
+        if current_style != CellStyle::default() {
+            buf.extend_from_slice(b"\x1b[0m");
+            current_style = CellStyle::default();
+        }
+        if !line.wrapped || line.text.is_empty() || idx + 1 == lines.len() {
+            buf.extend_from_slice(b"\r\n");
+        }
+    }
+
+    if current_style != CellStyle::default() {
+        buf.extend_from_slice(b"\x1b[0m");
+    }
+
+    if !buf.is_empty() {
+        let mut parser: Processor = Processor::new();
+        parser.advance(term, &buf);
+    }
+}
+
 /// Converts a grid row into a compact `StoredLine` with coalesced style runs.
 pub fn row_to_stored_line(row: &Row<Cell>, colors: &Colors) -> StoredLine {
     let wrapped = row
@@ -320,6 +486,8 @@ struct TabEventProxy {
     exited: Arc<AtomicBool>,
     wakeup: WakeupCallback,
     is_active_visible: Arc<AtomicBool>,
+    has_bell: Arc<AtomicBool>,
+    on_notify: NotifyCallback,
     color_scheme: Arc<AtomicU8>,
 }
 
@@ -369,12 +537,218 @@ impl EventListener for TabEventProxy {
                 #[cfg(not(target_os = "macos"))]
                 let _ = text;
             }
+            TermEvent::Bell => {
+                if !self.is_active_visible.load(Ordering::Relaxed) {
+                    self.has_bell.store(true, Ordering::Release);
+                }
+                (self.on_notify)(TerminalNotification {
+                    title: self.title.lock().clone(),
+                    body: String::new(),
+                });
+            }
             TermEvent::ChildExit(_) | TermEvent::Exit => {
                 self.exited.store(true, Ordering::Release);
                 self.notify_ui();
             }
             _ => {}
         }
+    }
+}
+
+fn mouse_echo_probe(encoded: &[u8]) -> Option<(String, bool)> {
+    if let Some(tail) = encoded.strip_prefix(b"\x1b[<") {
+        let s = std::str::from_utf8(tail).ok()?;
+        if s.len() >= 5 && (s.ends_with('M') || s.ends_with('m')) {
+            return Some((s.to_owned(), true));
+        }
+        return None;
+    }
+    if let Some(tail) = encoded.strip_prefix(b"\x1b[M")
+        && tail.len() == 3
+        && tail.iter().all(|&b| (0x20..=0x7E).contains(&b))
+        && tail.iter().filter(|&&b| b != b' ').count() >= 2
+    {
+        let s = std::str::from_utf8(tail).ok()?;
+        return Some((s.to_owned(), false));
+    }
+    None
+}
+
+fn grid_cursor_window_text<T>(term: &Term<T>) -> String {
+    let screen_lines = term.screen_lines();
+    if screen_lines == 0 {
+        return String::new();
+    }
+    let row_idx = term
+        .grid()
+        .cursor
+        .point
+        .line
+        .0
+        .clamp(0, screen_lines.saturating_sub(1) as i32) as usize;
+    let start_row = row_idx.saturating_sub(1);
+    let mut out = String::new();
+    for r in start_row..=row_idx {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let mut row_text = String::new();
+        for cell in &term.grid()[Line(r as i32)] {
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            row_text.push(cell.c);
+            if let Some(zw) = cell.zerowidth() {
+                for &ch in zw {
+                    row_text.push(ch);
+                }
+            }
+        }
+        out.push_str(row_text.trim_end_matches(' '));
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct MouseProbe {
+    needle: String,
+    is_sgr: bool,
+    sent_at: Instant,
+    baseline: usize,
+}
+
+#[derive(Debug, Default)]
+struct MouseStuckDetector {
+    active: bool,
+    dismissed: bool,
+    alert_pending: bool,
+    trigger_ready: bool,
+    probes: VecDeque<MouseProbe>,
+    hits: u8,
+    last_hit_at: Option<Instant>,
+}
+
+impl MouseStuckDetector {
+    fn is_suppressed(&self) -> bool {
+        self.dismissed || self.alert_pending
+    }
+
+    fn has_pending_probes(&self) -> bool {
+        !self.probes.is_empty() && !self.is_suppressed()
+    }
+
+    fn sync_mode(&mut self, mouse_mode_on: bool) {
+        if !mouse_mode_on {
+            self.active = false;
+            self.dismissed = false;
+            self.alert_pending = false;
+            self.trigger_ready = false;
+            self.probes.clear();
+            self.hits = 0;
+            self.last_hit_at = None;
+        } else {
+            self.active = true;
+        }
+    }
+
+    fn record_hit(&mut self, count: u8, now: Instant) -> bool {
+        if self.is_suppressed() {
+            return false;
+        }
+        if self
+            .last_hit_at
+            .is_some_and(|t| now.saturating_duration_since(t) > MOUSE_HIT_WINDOW)
+        {
+            self.hits = 0;
+        }
+        self.hits = self.hits.saturating_add(count);
+        self.last_hit_at = Some(now);
+        if self.hits >= MOUSE_STUCK_THRESHOLD {
+            self.alert_pending = true;
+            self.trigger_ready = true;
+            self.probes.clear();
+            return true;
+        }
+        false
+    }
+
+    fn record_mouse_sent(
+        &mut self,
+        encoded: &[u8],
+        local_shell: bool,
+        cursor_window: &str,
+        now: Instant,
+    ) -> bool {
+        self.active = true;
+        if self.is_suppressed() {
+            return false;
+        }
+        self.probes
+            .retain(|p| now.saturating_duration_since(p.sent_at) <= MOUSE_PROBE_TTL);
+        if local_shell && self.record_hit(1, now) {
+            return true;
+        }
+        if let Some((needle, is_sgr)) = mouse_echo_probe(encoded) {
+            let queued_same = self.probes.iter().filter(|p| p.needle == needle).count();
+            let baseline = cursor_window.matches(&needle).count() + queued_same;
+            if self.probes.len() >= MAX_PENDING_PROBES {
+                self.probes.pop_front();
+            }
+            self.probes.push_back(MouseProbe {
+                needle,
+                is_sgr,
+                sent_at: now,
+                baseline,
+            });
+        }
+        false
+    }
+
+    fn observe_output(&mut self, mouse_mode_on: bool, cursor_window: &str, now: Instant) {
+        self.sync_mode(mouse_mode_on);
+        if !mouse_mode_on || self.is_suppressed() || self.probes.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.probes);
+        let mut remaining = VecDeque::with_capacity(pending.len());
+        let mut added_hits: u8 = 0;
+
+        while let Some(probe) = pending.pop_front() {
+            if now.saturating_duration_since(probe.sent_at) > MOUSE_PROBE_TTL {
+                continue;
+            }
+            let count = cursor_window.matches(&probe.needle).count();
+            if count > probe.baseline {
+                let delta = if probe.is_sgr {
+                    u8::try_from(count.saturating_sub(probe.baseline)).unwrap_or(u8::MAX)
+                } else {
+                    1
+                };
+                added_hits = added_hits.saturating_add(delta);
+            } else {
+                remaining.push_back(probe);
+            }
+        }
+        self.probes = remaining;
+        if added_hits > 0 {
+            self.record_hit(added_hits, now);
+        }
+    }
+
+    fn take_trigger(&mut self) -> bool {
+        std::mem::replace(&mut self.trigger_ready, false)
+    }
+
+    fn apply_response(&mut self, choice: MouseRescueChoice) {
+        self.alert_pending = false;
+        self.trigger_ready = false;
+        self.probes.clear();
+        self.hits = 0;
+        self.last_hit_at = None;
+        self.dismissed = matches!(choice, MouseRescueChoice::KeepEnabled);
     }
 }
 
@@ -385,9 +759,11 @@ struct SharedTerminal {
     last_scroll_up_at: Option<Instant>,
     /// Bumped on every output batch and scrollback clear; lets session saves skip unchanged panes.
     generation: u64,
+    mouse_stuck: MouseStuckDetector,
 }
 
 pub struct TerminalTab {
+    id: u64,
     shared: Arc<FairMutex<SharedTerminal>>,
     pty_tx: Sender<PtyCmd>,
     poller: Arc<Poller>,
@@ -398,6 +774,7 @@ pub struct TerminalTab {
     last_size: (u16, u16, u16, u16),
     exited: Arc<AtomicBool>,
     is_active_visible: Arc<AtomicBool>,
+    has_bell: Arc<AtomicBool>,
     /// This pane's file in `SavedSession::scrollback_dir`.
     scrollback_file: String,
     /// `SharedTerminal::generation` last written to `scrollback_file` (`u64::MAX`: never).
@@ -416,6 +793,7 @@ impl TerminalTab {
         cell_h: u16,
         cfg: &Config,
         wakeup: WakeupCallback,
+        on_notify: NotifyCallback,
         color_scheme: Arc<AtomicU8>,
     ) -> io::Result<Self> {
         Self::spawn_with_session(
@@ -426,6 +804,7 @@ impl TerminalTab {
             cell_h,
             cfg,
             wakeup,
+            on_notify,
             color_scheme,
             None,
             None,
@@ -444,6 +823,7 @@ impl TerminalTab {
         cell_h: u16,
         cfg: &Config,
         wakeup: WakeupCallback,
+        on_notify: NotifyCallback,
         color_scheme: Arc<AtomicU8>,
         working_dir: Option<PathBuf>,
         restored_scrollback: Option<String>,
@@ -532,10 +912,13 @@ impl TerminalTab {
         let restored_path = restored_scrollback
             .as_deref()
             .and_then(SavedSession::scrollback_path);
-        if let Some(path) = &restored_path
-            && let Err(err) = cold.load_saved(path)
-        {
-            log::warn!("Failed to restore scrollback {}: {err}", path.display());
+        let tail_limit = usize::from(rows).saturating_sub(1);
+        let mut restored_tail = Vec::new();
+        if let Some(path) = &restored_path {
+            match cold.load_saved_with_tail(path, tail_limit) {
+                Ok(tail) => restored_tail = tail,
+                Err(err) => log::warn!("Failed to restore scrollback {}: {err}", path.display()),
+            }
         }
         // A restored pane keeps its file: if the next write fails, the old content stays on disk
         // instead of being pruned as unreferenced.
@@ -555,6 +938,7 @@ impl TerminalTab {
         let title = Arc::new(FairMutex::new(default_title.clone()));
         let exited = Arc::new(AtomicBool::new(false));
         let is_active_visible = Arc::new(AtomicBool::new(true));
+        let has_bell = Arc::new(AtomicBool::new(false));
 
         let proxy = TabEventProxy {
             title: Arc::clone(&title),
@@ -564,6 +948,8 @@ impl TerminalTab {
             exited: Arc::clone(&exited),
             wakeup: Arc::clone(&wakeup),
             is_active_visible: Arc::clone(&is_active_visible),
+            has_bell: Arc::clone(&has_bell),
+            on_notify: Arc::clone(&on_notify),
             color_scheme,
         };
 
@@ -572,11 +958,14 @@ impl TerminalTab {
             scrolling_history: hot_limit.saturating_add(HARVEST_HEADROOM),
             ..Default::default()
         };
-        let term = Term::new(
+        let mut term = Term::new(
             term_config,
             &TabDimensions::new(cols as usize, rows as usize),
             proxy,
         );
+        if !restored_tail.is_empty() {
+            replay_stored_lines(&mut term, &restored_tail);
+        }
 
         let shared = Arc::new(FairMutex::new(SharedTerminal {
             term,
@@ -584,12 +973,15 @@ impl TerminalTab {
             scroll_offset: 0,
             last_scroll_up_at: None,
             generation: 0,
+            mouse_stuck: MouseStuckDetector::default(),
         }));
 
         let thread_shared = Arc::clone(&shared);
         let thread_poller = Arc::clone(&poller);
         let thread_exited = Arc::clone(&exited);
         let thread_visible = Arc::clone(&is_active_visible);
+        let thread_title = Arc::clone(&title);
+        let thread_bell = Arc::clone(&has_bell);
 
         let io_thread = thread::Builder::new()
             .name(format!("pty-io-{id}"))
@@ -603,10 +995,14 @@ impl TerminalTab {
                     thread_exited,
                     wakeup,
                     thread_visible,
+                    thread_title,
+                    thread_bell,
+                    on_notify,
                 );
             })?;
 
         Ok(Self {
+            id,
             shared,
             pty_tx,
             poller,
@@ -617,10 +1013,15 @@ impl TerminalTab {
             last_size: (cols, rows, cell_w, cell_h),
             exited,
             is_active_visible,
+            has_bell,
             scrollback_file,
             saved_generation: Arc::new(AtomicU64::new(u64::MAX)),
             _io_thread: Some(io_thread),
         })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn send_bytes(&self, bytes: Vec<u8>) {
@@ -754,12 +1155,71 @@ impl TerminalTab {
         *self.shared.lock().term.mode()
     }
 
+    pub fn record_mouse_event(&self, encoded: &[u8], check_local_shell: bool) -> bool {
+        if self.exited() {
+            return false;
+        }
+        let local_shell =
+            cfg!(target_os = "macos") && check_local_shell && self.foreground_process().is_none();
+        let mut state = self.shared.lock();
+        if !state.term.mode().intersects(TermMode::MOUSE_MODE) || state.mouse_stuck.is_suppressed()
+        {
+            return false;
+        }
+        let cursor_window = grid_cursor_window_text(&state.term);
+        state
+            .mouse_stuck
+            .record_mouse_sent(encoded, local_shell, &cursor_window, Instant::now())
+    }
+
+    pub fn take_mouse_rescue_trigger(&self) -> bool {
+        self.shared.lock().mouse_stuck.take_trigger()
+    }
+
+    pub fn apply_mouse_rescue_response(&self, choice: MouseRescueChoice) {
+        let mut state = self.shared.lock();
+        if choice == MouseRescueChoice::Disable {
+            let mut parser: Processor = Processor::new();
+            parser.advance(&mut state.term, DISABLE_MOUSE_MODES_SEQ);
+            state.generation = state.generation.wrapping_add(1);
+            state.mouse_stuck.sync_mode(false);
+        }
+        state.mouse_stuck.apply_response(choice);
+    }
+
     pub fn title(&self) -> String {
         self.title.lock().clone()
     }
 
     pub fn exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.shared.lock().generation
+    }
+
+    pub fn search_scrollback(&self, query: &str) -> SearchResults {
+        let state = self.shared.lock();
+        search_shared_terminal(&state, query)
+    }
+
+    pub fn search_scrollback_hot(
+        &self,
+        query: &str,
+    ) -> (SearchResults, Option<ScrollbackSnapshot>) {
+        let state = self.shared.lock();
+        search_hot_shared(&state, query)
+    }
+
+    pub fn scroll_to_global_line(&mut self, global_line: usize) {
+        let mut state = self.shared.lock();
+        scroll_shared_to_global_line(&mut state, global_line);
+    }
+
+    pub fn link_at(&mut self, col: usize, row: usize) -> Option<DetectedLink> {
+        let mut state = self.shared.lock();
+        link_at_shared(&mut state, col, row)
     }
 
     pub fn current_cwd(&self) -> Option<PathBuf> {
@@ -775,8 +1235,29 @@ impl TerminalTab {
         }
     }
 
+    pub fn foreground_process(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            (!self.exited())
+                .then(|| crate::macos::foreground_process_name(self.master_fd, self.child_pid))
+                .flatten()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     pub fn set_active_visible(&self, visible: bool) {
         self.is_active_visible.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn has_bell(&self) -> bool {
+        self.has_bell.load(Ordering::Acquire)
+    }
+
+    pub fn clear_bell(&self) {
+        self.has_bell.store(false, Ordering::Release);
     }
 
     /// Captures a render-ready snapshot of the visible viewport without retaining the terminal lock.
@@ -860,6 +1341,7 @@ struct TabSlot {
     left: TerminalTab,
     right: Option<TerminalTab>,
     focused: PaneSide,
+    bell_clear_at: Option<Instant>,
 }
 
 impl TabSlot {
@@ -868,6 +1350,7 @@ impl TabSlot {
             left,
             right: None,
             focused: PaneSide::Left,
+            bell_clear_at: None,
         }
     }
 
@@ -915,11 +1398,47 @@ impl TabSlot {
         changed
     }
 
-    fn set_active_visible(&self, visible: bool) {
+    fn set_active_visible(&mut self, visible: bool) -> bool {
         self.left.set_active_visible(visible);
         if let Some(right) = &self.right {
             right.set_active_visible(visible);
         }
+        let has_bell = self.has_bell();
+        let (clear_now, armed_timer) =
+            update_bell_clear_deadline(&mut self.bell_clear_at, has_bell, visible, Instant::now());
+        if clear_now {
+            self.clear_bell();
+        }
+        armed_timer
+    }
+
+    fn has_bell(&self) -> bool {
+        self.left.has_bell() || self.right.as_ref().is_some_and(TerminalTab::has_bell)
+    }
+
+    fn clear_bell(&mut self) {
+        self.left.clear_bell();
+        if let Some(right) = &self.right {
+            right.clear_bell();
+        }
+        self.bell_clear_at = None;
+    }
+
+    fn expire_bell(&mut self, now: Instant) -> bool {
+        if self.bell_clear_at.is_some_and(|deadline| now >= deadline) {
+            self.clear_bell();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn foreground_process(&self) -> Option<String> {
+        self.left.foreground_process().or_else(|| {
+            self.right
+                .as_ref()
+                .and_then(TerminalTab::foreground_process)
+        })
     }
 
     /// Prunes exited panes inside this slot. Returns `(remove_slot, changed)`.
@@ -952,23 +1471,27 @@ pub struct TabManager {
     active: usize,
     next_id: u64,
     window_visible: bool,
+    bell_timer_needed: bool,
     color_scheme: Arc<AtomicU8>,
+    on_notify: NotifyCallback,
 }
 
 impl Default for TabManager {
     fn default() -> Self {
-        Self::new(ColorScheme::default())
+        Self::new(ColorScheme::default(), Arc::new(|_| {}))
     }
 }
 
 impl TabManager {
-    pub fn new(scheme: ColorScheme) -> Self {
+    pub fn new(scheme: ColorScheme, on_notify: NotifyCallback) -> Self {
         Self {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
             window_visible: true,
+            bell_timer_needed: false,
             color_scheme: Arc::new(AtomicU8::new(scheme.to_u8())),
+            on_notify,
         }
     }
 
@@ -1000,6 +1523,7 @@ impl TabManager {
             cell_h,
             cfg,
             wakeup,
+            Arc::clone(&self.on_notify),
             Arc::clone(&self.color_scheme),
         )?;
         self.tabs.push(TabSlot::single(tab));
@@ -1092,6 +1616,7 @@ impl TabManager {
             cell_h,
             cfg,
             wakeup,
+            Arc::clone(&self.on_notify),
             Arc::clone(&self.color_scheme),
             cwd,
             None,
@@ -1155,6 +1680,67 @@ impl TabManager {
         self.sync_active_visibility();
     }
 
+    pub fn take_bell_timer_needed(&mut self) -> bool {
+        std::mem::replace(&mut self.bell_timer_needed, false)
+    }
+
+    pub fn expire_bells(&mut self) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        for slot in &mut self.tabs {
+            changed |= slot.expire_bell(now);
+        }
+        changed
+    }
+
+    pub fn clear_active_bell(&mut self) -> bool {
+        let Some(slot) = self.tabs.get_mut(self.active) else {
+            return false;
+        };
+        if slot.has_bell() {
+            slot.clear_bell();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn tab_foreground_process(&self, idx: usize) -> Option<String> {
+        self.tabs.get(idx).and_then(TabSlot::foreground_process)
+    }
+
+    pub fn pane_by_id(&mut self, id: u64) -> Option<&mut TerminalTab> {
+        for slot in &mut self.tabs {
+            if slot.left.id() == id {
+                return Some(&mut slot.left);
+            }
+            if let Some(right) = &mut slot.right
+                && right.id() == id
+            {
+                return Some(right);
+            }
+        }
+        None
+    }
+
+    pub fn take_active_mouse_rescue_trigger(&self) -> Option<u64> {
+        let slot = self.tabs.get(self.active)?;
+        let primary = slot.active_pane();
+        if primary.take_mouse_rescue_trigger() {
+            return Some(primary.id());
+        }
+        if let Some(right) = &slot.right {
+            let secondary = match slot.focused_side() {
+                PaneSide::Left => right,
+                PaneSide::Right => &slot.left,
+            };
+            if secondary.take_mouse_rescue_trigger() {
+                return Some(secondary.id());
+            }
+        }
+        None
+    }
+
     pub fn snap_near_bottom_scroll(&mut self) {
         for slot in &mut self.tabs {
             slot.left.snap_near_bottom_scroll();
@@ -1209,6 +1795,7 @@ impl TabManager {
                 title: slot.left.title(),
                 right_title: slot.right.as_ref().map(TerminalTab::title),
                 is_active: idx == self.active,
+                has_bell: slot.has_bell(),
             })
             .collect()
     }
@@ -1285,6 +1872,7 @@ impl TabManager {
             grid.cell_h,
             cfg,
             wakeup,
+            Arc::clone(&self.on_notify),
             Arc::clone(&self.color_scheme),
             saved.cwd,
             saved.scrollback_file,
@@ -1335,6 +1923,7 @@ impl TabManager {
                             } else {
                                 PaneSide::Left
                             },
+                            bell_clear_at: None,
                         });
                     }
                     Err(err) => {
@@ -1354,10 +1943,35 @@ impl TabManager {
         }
     }
 
-    fn sync_active_visibility(&self) {
-        for (idx, slot) in self.tabs.iter().enumerate() {
-            slot.set_active_visible(self.window_visible && idx == self.active);
+    fn sync_active_visibility(&mut self) {
+        let visible = self.window_visible;
+        for (idx, slot) in self.tabs.iter_mut().enumerate() {
+            if slot.set_active_visible(visible && idx == self.active) {
+                self.bell_timer_needed = true;
+            }
         }
+    }
+}
+
+/// Updates a tab's delayed bell-clear deadline when visibility changes.
+/// Returns `(clear_now, armed_timer)`.
+fn update_bell_clear_deadline(
+    clear_at: &mut Option<Instant>,
+    has_bell: bool,
+    visible: bool,
+    now: Instant,
+) -> (bool, bool) {
+    if visible {
+        if has_bell && clear_at.is_none() {
+            *clear_at = Some(now + BELL_CLEAR_DELAY);
+            return (false, true);
+        }
+        (false, false)
+    } else if clear_at.is_some() {
+        *clear_at = None;
+        (true, false)
+    } else {
+        (false, false)
     }
 }
 
@@ -1436,6 +2050,687 @@ fn build_snapshot(state: &mut SharedTerminal, title: String, exited: bool) -> Te
         title,
         exited,
     }
+}
+
+fn search_shared_terminal(state: &SharedTerminal, query: &str) -> SearchResults {
+    let (mut results, cold_snap) = search_hot_shared(state, query);
+    if cold_snap.is_some() && !results.truncated && !query.is_empty() {
+        let query_lower: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        let mut folded = Vec::new();
+        state.cold.for_each_line_text_rev(|cold_idx, text| {
+            if find_line_matches(
+                text,
+                query,
+                &query_lower,
+                cold_idx,
+                &mut results.matches,
+                MAX_SEARCH_MATCHES,
+                &mut folded,
+            ) {
+                results.truncated = true;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    results
+}
+
+fn search_hot_shared(
+    state: &SharedTerminal,
+    query: &str,
+) -> (SearchResults, Option<ScrollbackSnapshot>) {
+    if query.is_empty() {
+        return (
+            SearchResults {
+                matches: Vec::new(),
+                truncated: false,
+                generation: state.generation,
+            },
+            None,
+        );
+    }
+
+    let query_lower: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let mode = *state.term.mode();
+    let alt = mode.contains(TermMode::ALT_SCREEN);
+    let rows = state.term.screen_lines();
+    let grid = state.term.grid();
+    let hot_lines = if alt { 0 } else { grid.history_size() };
+    let cold_lines = if alt { 0 } else { state.cold.total_lines() };
+    let total_history = cold_lines + hot_lines;
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    let mut buf = String::new();
+    let mut folded = Vec::new();
+
+    for r in (0..rows).rev() {
+        row_plain_text(&grid[Line(r as i32)], &mut buf);
+        if find_line_matches(
+            &buf,
+            query,
+            &query_lower,
+            total_history + r,
+            &mut matches,
+            MAX_SEARCH_MATCHES,
+            &mut folded,
+        ) {
+            truncated = true;
+            break;
+        }
+    }
+
+    if !alt && !truncated {
+        for h in 1..=hot_lines {
+            let global_line = total_history - h;
+            row_plain_text(&grid[Line(-(h as i32))], &mut buf);
+            if find_line_matches(
+                &buf,
+                query,
+                &query_lower,
+                global_line,
+                &mut matches,
+                MAX_SEARCH_MATCHES,
+                &mut folded,
+            ) {
+                truncated = true;
+                break;
+            }
+        }
+    }
+
+    let cold_snap = if !alt && !truncated && cold_lines > 0 {
+        state.cold.snapshot(Vec::new()).ok()
+    } else {
+        None
+    };
+
+    (
+        SearchResults {
+            matches,
+            truncated,
+            generation: state.generation,
+        },
+        cold_snap,
+    )
+}
+
+/// Scans a `ScrollbackSnapshot` from newest to oldest, appending cold matches to `results`.
+/// Returns `None` if `cancel` no longer equals `seq`.
+pub fn search_cold_snapshot(
+    snapshot: &ScrollbackSnapshot,
+    query: &str,
+    mut results: SearchResults,
+    cancel: &AtomicU64,
+    seq: u64,
+) -> Option<SearchResults> {
+    if cancel.load(Ordering::Acquire) != seq {
+        return None;
+    }
+    if query.is_empty() || results.truncated {
+        return Some(results);
+    }
+
+    let query_lower: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let mut folded = Vec::new();
+    let mut cancelled = false;
+
+    snapshot.for_each_line_text_rev(|cold_idx, text| {
+        if cancel.load(Ordering::Acquire) != seq {
+            cancelled = true;
+            return false;
+        }
+        if find_line_matches(
+            text,
+            query,
+            &query_lower,
+            cold_idx,
+            &mut results.matches,
+            MAX_SEARCH_MATCHES,
+            &mut folded,
+        ) {
+            results.truncated = true;
+            false
+        } else {
+            true
+        }
+    });
+
+    (!cancelled).then_some(results)
+}
+
+fn scroll_shared_to_global_line(state: &mut SharedTerminal, global_line: usize) {
+    if state.term.mode().contains(TermMode::ALT_SCREEN) {
+        return;
+    }
+    let rows = state.term.screen_lines();
+    let total_history = state.cold.total_lines() + state.term.grid().history_size();
+    let current_start = total_history.saturating_sub(state.scroll_offset);
+    if global_line >= current_start && global_line < current_start + rows {
+        return;
+    }
+    let desired_start = global_line.saturating_sub(rows / 2);
+    let new_offset = total_history
+        .saturating_sub(desired_start)
+        .min(total_history);
+    state.scroll_offset = new_offset;
+    state.last_scroll_up_at = (new_offset > 0).then(Instant::now);
+}
+
+fn row_plain_text(row: &Row<Cell>, buf: &mut String) {
+    buf.clear();
+    for cell in row {
+        if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        buf.push(cell.c);
+        if let Some(zw) = cell.zerowidth() {
+            for &ch in zw {
+                buf.push(ch);
+            }
+        }
+    }
+    let trimmed_len = buf.trim_end_matches(' ').len();
+    buf.truncate(trimmed_len);
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|win| win.eq_ignore_ascii_case(needle))
+}
+
+fn find_line_matches(
+    line_text: &str,
+    query: &str,
+    query_lower: &[char],
+    global_line: usize,
+    out: &mut Vec<SearchMatch>,
+    limit: usize,
+    folded: &mut Vec<(char, usize, usize)>,
+) -> bool {
+    if line_text.is_empty() || query.is_empty() {
+        return false;
+    }
+
+    if query.is_ascii() {
+        let q = query.as_bytes();
+        let h = line_text.as_bytes();
+        if !contains_ascii_ignore_case(h, q) {
+            return false;
+        }
+        if line_text.is_ascii() {
+            let mut on_line = Vec::new();
+            let mut i = 0usize;
+            while i + q.len() <= h.len() {
+                if let Some(slice) = h.get(i..i + q.len())
+                    && slice.eq_ignore_ascii_case(q)
+                {
+                    on_line.push(SearchMatch {
+                        global_line,
+                        start_col: i,
+                        end_col: i + q.len(),
+                    });
+                    i += q.len();
+                } else {
+                    i += 1;
+                }
+            }
+            for m in on_line.into_iter().rev() {
+                if out.len() >= limit {
+                    return true;
+                }
+                out.push(m);
+            }
+            return false;
+        }
+    }
+
+    let q_len = query_lower.len();
+    if q_len == 0 {
+        return false;
+    }
+    folded.clear();
+    let mut col = 0usize;
+    for ch in line_text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+        let start_col = col;
+        let end_col = col + w;
+        for lc in ch.to_lowercase() {
+            folded.push((lc, start_col, end_col));
+        }
+        col = end_col;
+    }
+    if q_len > folded.len() {
+        return false;
+    }
+
+    let mut on_line = Vec::new();
+    let mut i = 0usize;
+    while i + q_len <= folded.len() {
+        let matched = folded
+            .get(i..i + q_len)
+            .is_some_and(|win| win.iter().zip(query_lower).all(|((a, _, _), b)| a == b));
+        if matched {
+            if let (Some(first), Some(last)) = (folded.get(i), folded.get(i + q_len - 1)) {
+                on_line.push(SearchMatch {
+                    global_line,
+                    start_col: first.1,
+                    end_col: last.2,
+                });
+            }
+            i += q_len;
+        } else {
+            i += 1;
+        }
+    }
+
+    for m in on_line.into_iter().rev() {
+        if out.len() >= limit {
+            return true;
+        }
+        out.push(m);
+    }
+    false
+}
+
+/// Returns `true` for safe, launchable `http://`, `https://`, or `mailto:` URIs.
+pub fn is_allowed_url(uri: &str) -> bool {
+    if uri.is_empty() || uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if let Some(rest) =
+        strip_ascii_prefix(uri, "https://").or_else(|| strip_ascii_prefix(uri, "http://"))
+    {
+        return rest
+            .chars()
+            .next()
+            .is_some_and(|c| !matches!(c, '/' | '?' | '#'));
+    }
+    if let Some(rest) = strip_ascii_prefix(uri, "mailto:") {
+        return rest
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty());
+    }
+    false
+}
+
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| s.get(prefix.len()..))
+        .flatten()
+}
+
+/// Detects a plain-text `http://`, `https://`, or `mailto:` URL overlapping `(target_row, target_col)`.
+pub fn detect_url_at_cell(
+    logical_text: &str,
+    char_cells: &[(usize, usize, usize)],
+    target_row: usize,
+    target_col: usize,
+) -> Option<DetectedLink> {
+    let chars: Vec<(usize, char)> = logical_text.char_indices().collect();
+    if chars.len() != char_cells.len() {
+        return None;
+    }
+
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let &(byte_pos, _) = chars.get(idx)?;
+        let prev_is_alnum = idx
+            .checked_sub(1)
+            .and_then(|p| chars.get(p))
+            .is_some_and(|&(_, c)| c.is_ascii_alphanumeric());
+        let scheme_chars = if prev_is_alnum {
+            None
+        } else if let Some(tail) = logical_text.get(byte_pos..) {
+            if strip_ascii_prefix(tail, "https://").is_some() {
+                Some(8usize)
+            } else if strip_ascii_prefix(tail, "http://").is_some()
+                || strip_ascii_prefix(tail, "mailto:").is_some()
+            {
+                Some(7usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(scheme_len) = scheme_chars else {
+            idx += 1;
+            continue;
+        };
+
+        let mut end_idx = idx + scheme_len;
+        while let Some(&(_, ch)) = chars.get(end_idx) {
+            if ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                break;
+            }
+            end_idx += 1;
+        }
+
+        let mut trimmed_end = end_idx;
+        while trimmed_end > idx + scheme_len {
+            let Some(&(_, last_ch)) = chars.get(trimmed_end - 1) else {
+                break;
+            };
+            if matches!(last_ch, '.' | ',' | ';' | ':' | '!' | '?') {
+                trimmed_end -= 1;
+            } else if let Some(open_ch) = match last_ch {
+                ')' => Some('('),
+                ']' => Some('['),
+                '}' => Some('{'),
+                _ => None,
+            } {
+                let Some(slice) = chars.get(idx..trimmed_end) else {
+                    break;
+                };
+                let opens = slice.iter().filter(|&&(_, c)| c == open_ch).count();
+                let closes = slice.iter().filter(|&&(_, c)| c == last_ch).count();
+                if closes > opens {
+                    trimmed_end -= 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let end_byte = chars
+            .get(trimmed_end)
+            .map_or(logical_text.len(), |&(b, _)| b);
+        if let Some(candidate) = logical_text.get(byte_pos..end_byte)
+            && is_allowed_url(candidate)
+            && let Some(cell_slice) = char_cells.get(idx..trimmed_end)
+            && cell_slice
+                .iter()
+                .any(|&(r, c, w)| r == target_row && target_col >= c && target_col < c + w)
+        {
+            return Some(DetectedLink {
+                uri: candidate.to_owned(),
+                spans: build_link_spans(cell_slice),
+            });
+        }
+
+        idx = end_idx.max(idx + 1);
+    }
+
+    None
+}
+
+fn build_link_spans(cells: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    for &(row, col, width) in cells {
+        let end_col = col.saturating_add(width.max(1));
+        if let Some(last) = spans.last_mut()
+            && last.0 == row
+            && col <= last.2
+        {
+            last.2 = last.2.max(end_col);
+        } else {
+            spans.push((row, col, end_col));
+        }
+    }
+    spans
+}
+
+fn link_at_shared(state: &mut SharedTerminal, col: usize, row: usize) -> Option<DetectedLink> {
+    clamp_scroll_offset(state);
+    let cols = state.term.columns();
+    let rows = state.term.screen_lines();
+    if row >= rows || col >= cols {
+        return None;
+    }
+
+    let alt = state.term.mode().contains(TermMode::ALT_SCREEN);
+    let hot_lines = if alt {
+        0
+    } else {
+        state.term.grid().history_size()
+    };
+    let cold_lines = if alt { 0 } else { state.cold.total_lines() };
+    let total_history = cold_lines + hot_lines;
+    let start_global = total_history.saturating_sub(state.scroll_offset);
+
+    if let Some(osc_link) = osc8_link_at(
+        &state.term,
+        cols,
+        rows,
+        cold_lines,
+        total_history,
+        start_global,
+        col,
+        row,
+    ) {
+        return Some(osc_link);
+    }
+
+    const MAX_WRAP_SPAN: usize = 16;
+    let mut first_row = row;
+    while first_row > 0 && row - first_row < MAX_WRAP_SPAN {
+        let prev_global = start_global + first_row - 1;
+        let Some((_, wrapped)) = row_text_for_link(state, prev_global, cold_lines, total_history)
+        else {
+            break;
+        };
+        if !wrapped {
+            break;
+        }
+        first_row -= 1;
+    }
+
+    let mut last_row = row;
+    while last_row + 1 < rows && last_row - row < MAX_WRAP_SPAN {
+        let curr_global = start_global + last_row;
+        let Some((_, wrapped)) = row_text_for_link(state, curr_global, cold_lines, total_history)
+        else {
+            break;
+        };
+        if !wrapped {
+            break;
+        }
+        last_row += 1;
+    }
+
+    let mut logical_text = String::new();
+    let mut char_cells = Vec::new();
+    for r in first_row..=last_row {
+        let Some((text, _)) = row_text_for_link(state, start_global + r, cold_lines, total_history)
+        else {
+            break;
+        };
+        let mut c_col = 0usize;
+        for ch in text.chars() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+            if c_col + w > cols {
+                break;
+            }
+            logical_text.push(ch);
+            char_cells.push((r, c_col, w));
+            c_col += w;
+        }
+    }
+
+    detect_url_at_cell(&logical_text, &char_cells, row, col)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves OSC 8 cell links across live grid coordinates and cold boundary"
+)]
+fn osc8_link_at(
+    term: &Term<TabEventProxy>,
+    cols: usize,
+    rows: usize,
+    cold_lines: usize,
+    total_history: usize,
+    start_global: usize,
+    col: usize,
+    row: usize,
+) -> Option<DetectedLink> {
+    if start_global + row < cold_lines {
+        return None;
+    }
+    let grid = term.grid();
+    let grid_line = |r: usize| Line((start_global + r) as i32 - total_history as i32);
+
+    let effective_col = |r: usize, c: usize| -> usize {
+        let line = grid_line(r);
+        if c > 0
+            && grid[Point::new(line, Column(c))]
+                .flags
+                .contains(Flags::WIDE_CHAR_SPACER)
+        {
+            c - 1
+        } else {
+            c
+        }
+    };
+
+    let target_col = effective_col(row, col);
+    let target_link = grid[Point::new(grid_line(row), Column(target_col))].hyperlink()?;
+    if !is_allowed_url(target_link.uri()) {
+        return None;
+    }
+
+    let row_wrapped = |r: usize| -> bool {
+        if start_global + r < cold_lines {
+            return false;
+        }
+        grid[grid_line(r)]
+            .last()
+            .is_some_and(|c| c.flags.contains(Flags::WRAPLINE))
+    };
+
+    let cell_has_link = |r: usize, c: usize| -> bool {
+        if start_global + r < cold_lines {
+            return false;
+        }
+        let ec = effective_col(r, c);
+        grid[Point::new(grid_line(r), Column(ec))]
+            .hyperlink()
+            .as_ref()
+            == Some(&target_link)
+    };
+
+    let mut start_r = row;
+    let mut start_c = target_col;
+    loop {
+        if start_c > 0 {
+            let prev_c = effective_col(start_r, start_c - 1);
+            if cell_has_link(start_r, prev_c) {
+                start_c = prev_c;
+                continue;
+            }
+            break;
+        }
+        if start_r > 0 && row_wrapped(start_r - 1) && cell_has_link(start_r - 1, cols - 1) {
+            start_r -= 1;
+            start_c = effective_col(start_r, cols - 1);
+            continue;
+        }
+        break;
+    }
+
+    let mut end_r = row;
+    let mut end_c = target_col;
+    loop {
+        let cell_w = if grid[Point::new(grid_line(end_r), Column(end_c))]
+            .flags
+            .contains(Flags::WIDE_CHAR)
+        {
+            2
+        } else {
+            1
+        };
+        let next_c = end_c + cell_w;
+        if next_c < cols {
+            if cell_has_link(end_r, next_c) {
+                end_c = next_c;
+                continue;
+            }
+            break;
+        }
+        if end_r + 1 < rows && row_wrapped(end_r) && cell_has_link(end_r + 1, 0) {
+            end_r += 1;
+            end_c = 0;
+            continue;
+        }
+        break;
+    }
+
+    let mut spans = Vec::with_capacity(end_r - start_r + 1);
+    for r in start_r..=end_r {
+        let sc = if r == start_r { start_c } else { 0 };
+        let ec = if r == end_r {
+            let last_w = if grid[Point::new(grid_line(r), Column(end_c))]
+                .flags
+                .contains(Flags::WIDE_CHAR)
+            {
+                2
+            } else {
+                1
+            };
+            (end_c + last_w).min(cols)
+        } else {
+            cols
+        };
+        if ec > sc {
+            spans.push((r, sc, ec));
+        }
+    }
+
+    Some(DetectedLink {
+        uri: target_link.uri().to_owned(),
+        spans,
+    })
+}
+
+fn row_text_for_link(
+    state: &mut SharedTerminal,
+    global_idx: usize,
+    cold_lines: usize,
+    total_history: usize,
+) -> Option<(String, bool)> {
+    if global_idx < cold_lines {
+        return state
+            .cold
+            .get_line(global_idx)
+            .map(|l| (l.text.clone(), l.wrapped));
+    }
+    let grid_line = Line(global_idx as i32 - total_history as i32);
+    let grid_row = &state.term.grid()[grid_line];
+    let wrapped = grid_row
+        .last()
+        .is_some_and(|c| c.flags.contains(Flags::WRAPLINE));
+    let mut text = String::with_capacity(grid_row.len());
+    for cell in grid_row {
+        if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        text.push(cell.c);
+        if let Some(zw) = cell.zerowidth() {
+            for &ch in zw {
+                text.push(ch);
+            }
+        }
+    }
+    if !wrapped {
+        let trimmed = text.trim_end_matches(' ').len();
+        text.truncate(trimmed);
+    }
+    Some((text, wrapped))
 }
 
 /// Hot history and screen rows, oldest first, without trailing blank rows.
@@ -1597,6 +2892,153 @@ fn compute_selection_ranges(
     ranges
 }
 
+const MAX_OSC_NOTIFY_BYTES: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OscScanState {
+    Ground,
+    Esc,
+    Osc,
+    OscEsc,
+    OscOverflow,
+    OscOverflowEsc,
+}
+
+struct OscNotifyScanner {
+    state: OscScanState,
+    buf: Vec<u8>,
+}
+
+impl OscNotifyScanner {
+    fn new() -> Self {
+        Self {
+            state: OscScanState::Ground,
+            buf: Vec::with_capacity(128),
+        }
+    }
+
+    fn advance(&mut self, chunk: &[u8], mut on_emit: impl FnMut(Option<String>, String)) {
+        for &b in chunk {
+            match self.state {
+                OscScanState::Ground => {
+                    if b == 0x1b {
+                        self.state = OscScanState::Esc;
+                    }
+                }
+                OscScanState::Esc => match b {
+                    b']' => {
+                        self.buf.clear();
+                        self.state = OscScanState::Osc;
+                    }
+                    0x1b => {}
+                    _ => self.state = OscScanState::Ground,
+                },
+                OscScanState::Osc => match b {
+                    0x07 => {
+                        if let Some((title, body)) = parse_osc_notification(&self.buf) {
+                            on_emit(title, body);
+                        }
+                        self.buf.clear();
+                        self.state = OscScanState::Ground;
+                    }
+                    0x1b => self.state = OscScanState::OscEsc,
+                    _ => {
+                        if self.buf.len() < MAX_OSC_NOTIFY_BYTES {
+                            self.buf.push(b);
+                        } else {
+                            self.buf.clear();
+                            self.state = OscScanState::OscOverflow;
+                        }
+                    }
+                },
+                OscScanState::OscEsc => match b {
+                    b'\\' | 0x07 => {
+                        if let Some((title, body)) = parse_osc_notification(&self.buf) {
+                            on_emit(title, body);
+                        }
+                        self.buf.clear();
+                        self.state = OscScanState::Ground;
+                    }
+                    b']' => {
+                        self.buf.clear();
+                        self.state = OscScanState::Osc;
+                    }
+                    0x1b => {}
+                    _ => {
+                        self.buf.clear();
+                        self.state = OscScanState::Ground;
+                    }
+                },
+                OscScanState::OscOverflow => match b {
+                    0x07 => self.state = OscScanState::Ground,
+                    0x1b => self.state = OscScanState::OscOverflowEsc,
+                    _ => {}
+                },
+                OscScanState::OscOverflowEsc => match b {
+                    b'\\' | 0x07 => self.state = OscScanState::Ground,
+                    b']' => {
+                        self.buf.clear();
+                        self.state = OscScanState::Osc;
+                    }
+                    0x1b => {}
+                    _ => self.state = OscScanState::OscOverflow,
+                },
+            }
+        }
+    }
+}
+
+fn sanitize_osc_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn parse_osc_notification(payload: &[u8]) -> Option<(Option<String>, String)> {
+    let text = std::str::from_utf8(payload).ok()?;
+    if let Some(rest) = text.strip_prefix("9;") {
+        if rest.starts_with("4;") {
+            return None;
+        }
+        let body = sanitize_osc_text(rest, 200);
+        return (!body.is_empty()).then_some((None, body));
+    }
+    if let Some(rest) = text.strip_prefix("777;notify;") {
+        if let Some((raw_title, raw_body)) = rest.split_once(';') {
+            let title = sanitize_osc_text(raw_title, 80);
+            let body = sanitize_osc_text(raw_body, 200);
+            let opt_title = (!title.is_empty()).then_some(title);
+            return if !body.is_empty() {
+                Some((opt_title, body))
+            } else {
+                opt_title.map(|t| (None, t))
+            };
+        }
+        let body = sanitize_osc_text(rest, 200);
+        return (!body.is_empty()).then_some((None, body));
+    }
+    None
+}
+
+struct PtyNotify<'a> {
+    osc: &'a mut OscNotifyScanner,
+    title: &'a Arc<FairMutex<String>>,
+    has_bell: &'a Arc<AtomicBool>,
+    is_active_visible: &'a Arc<AtomicBool>,
+    on_notify: &'a NotifyCallback,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pty_loop(
     mut pty: Pty,
@@ -1607,6 +3049,9 @@ fn run_pty_loop(
     exited: Arc<AtomicBool>,
     wakeup: WakeupCallback,
     is_active_visible: Arc<AtomicBool>,
+    title: Arc<FairMutex<String>>,
+    has_bell: Arc<AtomicBool>,
+    on_notify: NotifyCallback,
 ) {
     let poll_opts = PollMode::Level;
     let mut interest = PollEvent::readable(PTY_READ_WRITE_TOKEN);
@@ -1620,6 +3065,7 @@ fn run_pty_loop(
 
     let mut events = Events::new();
     let mut parser: Processor = Processor::new();
+    let mut osc_scanner = OscNotifyScanner::new();
     let mut write_queue: VecDeque<(Vec<u8>, usize)> = VecDeque::new();
     let mut buf = [0u8; READ_CHUNK_SIZE];
 
@@ -1697,8 +3143,21 @@ fn run_pty_loop(
         }
 
         if readable || child_exited {
-            let (did_output, hit_eof_or_err) =
-                drain_pty_read(&mut pty, &mut buf, &mut parser, &shared, hot_limit);
+            let mut notify = PtyNotify {
+                osc: &mut osc_scanner,
+                title: &title,
+                has_bell: &has_bell,
+                is_active_visible: &is_active_visible,
+                on_notify: &on_notify,
+            };
+            let (did_output, hit_eof_or_err) = drain_pty_read(
+                &mut pty,
+                &mut buf,
+                &mut parser,
+                &shared,
+                hot_limit,
+                &mut notify,
+            );
             if did_output {
                 notify_repaint(&wakeup, &is_active_visible);
             }
@@ -1734,6 +3193,7 @@ fn drain_pty_read(
     parser: &mut Processor,
     shared: &Arc<FairMutex<SharedTerminal>>,
     hot_limit: usize,
+    notify: &mut PtyNotify<'_>,
 ) -> (bool, bool) {
     let mut did_output = false;
     let mut total_bytes = 0;
@@ -1768,7 +3228,25 @@ fn drain_pty_read(
                     if state.scroll_offset == 0 {
                         state.last_scroll_up_at = None;
                     }
+                    let mouse_mode_on = state.term.mode().intersects(TermMode::MOUSE_MODE);
+                    if mouse_mode_on && state.mouse_stuck.has_pending_probes() {
+                        let cursor_window = grid_cursor_window_text(&state.term);
+                        state
+                            .mouse_stuck
+                            .observe_output(true, &cursor_window, Instant::now());
+                    } else {
+                        state.mouse_stuck.sync_mode(mouse_mode_on);
+                    }
                 }
+                notify.osc.advance(chunk, |opt_title, body| {
+                    if !notify.is_active_visible.load(Ordering::Relaxed) {
+                        notify.has_bell.store(true, Ordering::Release);
+                    }
+                    (notify.on_notify)(TerminalNotification {
+                        title: opt_title.unwrap_or_else(|| notify.title.lock().clone()),
+                        body,
+                    });
+                });
                 did_output = true;
                 total_bytes += n;
                 if total_bytes >= MAX_READ_BATCH {
@@ -1949,6 +3427,8 @@ mod tests {
             exited: Arc::new(AtomicBool::new(false)),
             wakeup: Arc::new(|| {}),
             is_active_visible: Arc::new(AtomicBool::new(false)),
+            has_bell: Arc::new(AtomicBool::new(false)),
+            on_notify: Arc::new(|_| {}),
             color_scheme: Arc::new(AtomicU8::new(ColorScheme::default().to_u8())),
         };
 
@@ -1965,6 +3445,7 @@ mod tests {
             scroll_offset: 0,
             last_scroll_up_at: None,
             generation: 0,
+            mouse_stuck: MouseStuckDetector::default(),
         };
 
         let mut parser: Processor = Processor::new();
@@ -2045,6 +3526,8 @@ mod tests {
             exited: Arc::new(AtomicBool::new(false)),
             wakeup: Arc::new(|| {}),
             is_active_visible: Arc::new(AtomicBool::new(false)),
+            has_bell: Arc::new(AtomicBool::new(false)),
+            on_notify: Arc::new(|_| {}),
             color_scheme: Arc::clone(&scheme),
         };
 
@@ -2129,6 +3612,8 @@ mod tests {
             exited: Arc::new(AtomicBool::new(false)),
             wakeup: Arc::new(|| {}),
             is_active_visible: Arc::new(AtomicBool::new(false)),
+            has_bell: Arc::new(AtomicBool::new(false)),
+            on_notify: Arc::new(|_| {}),
             color_scheme: Arc::new(AtomicU8::new(ColorScheme::default().to_u8())),
         };
         let mut term = Term::new(
@@ -2200,5 +3685,686 @@ mod tests {
             update_scroll_offset_on_output(98, 5, 100, false, long_ago),
             100
         );
+    }
+
+    #[test]
+    fn find_line_matches_handles_ascii_unicode_wide_and_order() {
+        let run = |line: &str, q: &str, limit: usize| {
+            let ql: Vec<char> = q.chars().flat_map(char::to_lowercase).collect();
+            let mut out = Vec::new();
+            let mut folded = Vec::new();
+            let truncated = find_line_matches(line, q, &ql, 7, &mut out, limit, &mut folded);
+            (out, truncated)
+        };
+
+        // Non-overlapping ASCII case-insensitive, newest-to-oldest (right-to-left) on line.
+        let (m, trunc) = run("aaaa Foo foo", "aa", 10);
+        assert!(!trunc);
+        assert_eq!(
+            m,
+            vec![
+                SearchMatch {
+                    global_line: 7,
+                    start_col: 2,
+                    end_col: 4,
+                },
+                SearchMatch {
+                    global_line: 7,
+                    start_col: 0,
+                    end_col: 2,
+                },
+            ]
+        );
+
+        // ASCII query on a line with non-ASCII prompt prefix computes exact cell columns.
+        let (m, _) = run("❯ echo hello", "ECHO", 10);
+        assert_eq!(
+            m,
+            vec![SearchMatch {
+                global_line: 7,
+                start_col: 2,
+                end_col: 6,
+            }]
+        );
+
+        // Czech diacritics + wide CJK prefix column alignment.
+        let (m, _) = run("中Žluťoučký kůň", "žluťoučký", 10);
+        assert_eq!(
+            m,
+            vec![SearchMatch {
+                global_line: 7,
+                start_col: 2,
+                end_col: 11,
+            }]
+        );
+
+        // Truncation limit stops cleanly.
+        let (m, trunc) = run("foo bar foo bar foo", "foo", 2);
+        assert!(trunc);
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn search_scrollback_scans_screen_hot_and_cold_and_scrolls_to_match() {
+        let (pty_tx, _pty_rx) = mpsc::channel();
+        let poller = Arc::new(Poller::new().expect("poller"));
+        let proxy = TabEventProxy {
+            title: Arc::new(FairMutex::new("zsh".to_owned())),
+            default_title: "zsh".to_owned(),
+            pty_tx,
+            poller,
+            exited: Arc::new(AtomicBool::new(false)),
+            wakeup: Arc::new(|| {}),
+            is_active_visible: Arc::new(AtomicBool::new(false)),
+            has_bell: Arc::new(AtomicBool::new(false)),
+            on_notify: Arc::new(|_| {}),
+            color_scheme: Arc::new(AtomicU8::new(ColorScheme::default().to_u8())),
+        };
+        let hot_limit = 3;
+        let term_config = alacritty_terminal::term::Config {
+            scrolling_history: hot_limit + HARVEST_HEADROOM,
+            ..Default::default()
+        };
+        let term = Term::new(term_config, &TabDimensions::new(40, 4), proxy);
+        let cold = ColdScrollback::new().expect("cold");
+        let mut state = SharedTerminal {
+            term,
+            cold,
+            scroll_offset: 0,
+            last_scroll_up_at: None,
+            generation: 9,
+            mouse_stuck: MouseStuckDetector::default(),
+        };
+        let mut parser: Processor = Processor::new();
+        let total = CHUNK_SIZE + hot_limit + 3;
+        for i in 0..total {
+            let line = if i == 10 || i == CHUNK_SIZE + 1 || i == total - 1 {
+                format!("needle-{i}\r\n")
+            } else {
+                format!("line-{i}\r\n")
+            };
+            parser.advance(&mut state.term, line.as_bytes());
+        }
+        harvest_cold_scrollback(&mut state, hot_limit);
+        assert_eq!(state.cold.total_lines(), CHUNK_SIZE);
+
+        let res = search_shared_terminal(&state, "NEEDLE");
+        assert!(!res.truncated);
+        assert_eq!(res.generation, 9);
+        assert_eq!(res.matches.len(), 3);
+        // Ordered newest -> oldest: screen row, hot history, cold chunk.
+        assert!(res.matches[0].global_line > res.matches[1].global_line);
+        assert!(res.matches[1].global_line > res.matches[2].global_line);
+        assert_eq!(res.matches[2].global_line, 10);
+
+        // Split hot + async cold snapshot search matches sync search identically, and obeys cancel.
+        let (hot_res, cold_snap) = search_hot_shared(&state, "NEEDLE");
+        let cold_snap = cold_snap.expect("cold snapshot");
+        assert_eq!(hot_res.matches.len(), 2);
+        let cancel = AtomicU64::new(42);
+        assert!(search_cold_snapshot(&cold_snap, "NEEDLE", hot_res.clone(), &cancel, 41).is_none());
+        let async_res =
+            search_cold_snapshot(&cold_snap, "NEEDLE", hot_res, &cancel, 42).expect("completed");
+        assert_eq!(async_res.matches, res.matches);
+
+        // Scrolling to the deep cold match brings it into the snapshot viewport.
+        scroll_shared_to_global_line(&mut state, res.matches[2].global_line);
+        let snap = build_snapshot(&mut state, "zsh".to_owned(), false);
+        assert!(snap.lines.iter().any(|l| l.text == "needle-10"));
+    }
+
+    #[test]
+    fn url_allowlist_and_plain_text_detection_handle_punctuation_and_wrapping() {
+        assert!(is_allowed_url("https://example.com"));
+        assert!(is_allowed_url("HTTP://EXAMPLE.COM/path?a=1#frag"));
+        assert!(is_allowed_url("mailto:user@example.com"));
+        assert!(!is_allowed_url("javascript:alert(1)"));
+        assert!(!is_allowed_url("file:///etc/passwd"));
+        assert!(!is_allowed_url("https:///no-host"));
+        assert!(!is_allowed_url("mailto:invalid"));
+        assert!(!is_allowed_url("https://bad host.com"));
+
+        let build_cells = |lines: &[&str]| {
+            let mut text = String::new();
+            let mut cells = Vec::new();
+            for (r, line) in lines.iter().enumerate() {
+                let mut c = 0usize;
+                for ch in line.chars() {
+                    let w = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+                    text.push(ch);
+                    cells.push((r, c, w));
+                    c += w;
+                }
+            }
+            (text, cells)
+        };
+
+        // Sentence punctuation + parenthesized URL + Wikipedia balanced parens + mailto.
+        let (text, cells) = build_cells(&[
+            "中 See (https://example.com/a), https://en.wikipedia.org/wiki/Rust_(lang). mailto:hi@bliq.app!",
+        ]);
+        // Hovering inside "(https://example.com/a)," skips leading '(' and trailing "),".
+        let first = detect_url_at_cell(&text, &cells, 0, 12).expect("first url");
+        assert_eq!(first.uri, "https://example.com/a");
+        assert_eq!(first.spans, vec![(0, 8, 29)]);
+        assert!(detect_url_at_cell(&text, &cells, 0, 7).is_none()); // '('
+        assert!(detect_url_at_cell(&text, &cells, 0, 29).is_none()); // ')'
+
+        let wiki = detect_url_at_cell(&text, &cells, 0, 60).expect("wiki url");
+        assert_eq!(wiki.uri, "https://en.wikipedia.org/wiki/Rust_(lang)");
+
+        let mail = detect_url_at_cell(&text, &cells, 0, 80).expect("mailto");
+        assert_eq!(mail.uri, "mailto:hi@bliq.app");
+
+        // URL wrapped across 2 rows produces 2 spans.
+        let (wrapped_text, wrapped_cells) = build_cells(&["open https://exam", "ple.com/test now"]);
+        let wrapped = detect_url_at_cell(&wrapped_text, &wrapped_cells, 1, 2).expect("wrapped");
+        assert_eq!(wrapped.uri, "https://example.com/test");
+        assert_eq!(wrapped.spans, vec![(0, 5, 17), (1, 0, 12)]);
+    }
+
+    #[test]
+    fn osc8_hyperlink_detection_works_and_filters_unsafe_schemes() {
+        let (pty_tx, _pty_rx) = mpsc::channel();
+        let poller = Arc::new(Poller::new().expect("poller"));
+        let proxy = TabEventProxy {
+            title: Arc::new(FairMutex::new("zsh".to_owned())),
+            default_title: "zsh".to_owned(),
+            pty_tx,
+            poller,
+            exited: Arc::new(AtomicBool::new(false)),
+            wakeup: Arc::new(|| {}),
+            is_active_visible: Arc::new(AtomicBool::new(false)),
+            has_bell: Arc::new(AtomicBool::new(false)),
+            on_notify: Arc::new(|_| {}),
+            color_scheme: Arc::new(AtomicU8::new(ColorScheme::default().to_u8())),
+        };
+        let term = Term::new(
+            alacritty_terminal::term::Config::default(),
+            &TabDimensions::new(40, 4),
+            proxy,
+        );
+        let cold = ColdScrollback::new().expect("cold");
+        let mut state = SharedTerminal {
+            term,
+            cold,
+            scroll_offset: 0,
+            last_scroll_up_at: None,
+            generation: 0,
+            mouse_stuck: MouseStuckDetector::default(),
+        };
+
+        let mut parser: Processor = Processor::new();
+        parser.advance(
+            &mut state.term,
+            b"go \x1b]8;;https://example.com/docs\x07click here\x1b]8;;\x07 and \x1b]8;;file:///etc/passwd\x07bad\x1b]8;;\x07",
+        );
+
+        let safe = link_at_shared(&mut state, 6, 0).expect("OSC 8 link");
+        assert_eq!(safe.uri, "https://example.com/docs");
+        assert_eq!(safe.spans, vec![(0, 3, 13)]);
+
+        // Unsafe file:// scheme must be rejected.
+        assert!(link_at_shared(&mut state, 19, 0).is_none());
+    }
+
+    #[test]
+    fn osc_notify_scanner_parses_osc9_osc777_chunk_splits_and_ignores_progress() {
+        let mut scanner = OscNotifyScanner::new();
+        let mut seen = Vec::new();
+
+        // Standard OSC 9 (BEL) and OSC 9 (ST), plus progress sequence (ignored).
+        scanner.advance(
+            b"hello\x1b]9;Build done\x07mid\x1b]9;4;1;50\x07\x1b]9;Deploy\tready\x1b\\",
+            |t, b| seen.push((t, b)),
+        );
+        assert_eq!(
+            seen,
+            vec![
+                (None, "Build done".to_owned()),
+                (None, "Deploy ready".to_owned()),
+            ]
+        );
+        seen.clear();
+
+        // OSC 777;notify;title;body split across 1-byte chunks + oversized OSC recovery.
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"\x1b]777;notify;Cargo;Tests\npassed\x07");
+        stream.extend_from_slice(b"\x1b]9;");
+        stream.extend(std::iter::repeat_n(b'x', MAX_OSC_NOTIFY_BYTES + 64));
+        stream.extend_from_slice(b"\x07\x1b]9;After overflow\x07");
+
+        for byte in stream.chunks(1) {
+            scanner.advance(byte, |t, b| seen.push((t, b)));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (Some("Cargo".to_owned()), "Tests passed".to_owned()),
+                (None, "After overflow".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn bell_clear_deadline_arms_on_show_and_clears_after_delay_or_hide() {
+        let t0 = Instant::now();
+        let mut clear_at = None;
+
+        // Becoming visible with an active bell arms the grace timer instead of clearing immediately.
+        assert_eq!(
+            update_bell_clear_deadline(&mut clear_at, true, true, t0),
+            (false, true)
+        );
+        let deadline = clear_at.expect("deadline armed");
+        assert_eq!(deadline, t0 + BELL_CLEAR_DELAY);
+
+        // Staying visible does not re-arm the timer.
+        assert_eq!(
+            update_bell_clear_deadline(&mut clear_at, true, true, t0 + Duration::from_secs(1)),
+            (false, false)
+        );
+        assert_eq!(clear_at, Some(deadline));
+
+        // Hiding or switching away after having seen the bell clears it right away.
+        assert_eq!(
+            update_bell_clear_deadline(&mut clear_at, true, false, t0 + Duration::from_secs(1)),
+            (true, false)
+        );
+        assert_eq!(clear_at, None);
+    }
+
+    #[test]
+    fn mouse_echo_probe_parses_sgr_and_printable_x10_only() {
+        assert_eq!(
+            mouse_echo_probe(b"\x1b[<0;43;16M"),
+            Some(("0;43;16M".to_owned(), true))
+        );
+        assert_eq!(
+            mouse_echo_probe(b"\x1b[<0;43;16m"),
+            Some(("0;43;16m".to_owned(), true))
+        );
+        assert_eq!(
+            mouse_echo_probe(b"\x1b[<64;43;16M"),
+            Some(("64;43;16M".to_owned(), true))
+        );
+        assert_eq!(
+            mouse_echo_probe(b"\x1b[M K0"),
+            Some((" K0".to_owned(), false))
+        );
+
+        assert_eq!(mouse_echo_probe(b"\x1b[<1;2M"), None);
+        assert_eq!(mouse_echo_probe(b"\x1b[<0;43;16X"), None);
+        assert_eq!(mouse_echo_probe(b"\x1b[M  0"), None);
+        assert_eq!(mouse_echo_probe(b"\x1b[M\x1fK0"), None);
+        assert_eq!(mouse_echo_probe(b"\x1b[M K"), None);
+    }
+
+    #[test]
+    fn stuck_detector_local_shell_requires_two_hits_within_window() {
+        let t0 = Instant::now();
+        let mut det = MouseStuckDetector::default();
+
+        assert!(!det.record_mouse_sent(b"\x1b[<0;10;5M", true, "zsh% ", t0));
+        assert!(!det.take_trigger());
+
+        // Expired window resets the counter so an isolated accidental click does not accumulate forever.
+        let t_late = t0 + MOUSE_HIT_WINDOW + Duration::from_millis(50);
+        assert!(!det.record_mouse_sent(b"\x1b[<0;10;5m", true, "zsh% ", t_late));
+        assert!(!det.take_trigger());
+
+        // Second local-shell hit inside the window triggers immediately.
+        let t_next = t_late + Duration::from_millis(20);
+        assert!(det.record_mouse_sent(b"\x1b[<64;10;5M", true, "zsh% ", t_next));
+        assert!(det.take_trigger());
+        assert!(!det.take_trigger());
+    }
+
+    #[test]
+    fn stuck_detector_echo_back_handles_ssh_bursts_duplicates_and_dismissal() {
+        let t0 = Instant::now();
+        let mut det = MouseStuckDetector::default();
+
+        // Click press + release echoed over SSH triggers after 2 hits.
+        assert!(!det.record_mouse_sent(b"\x1b[<0;43;16M", false, "ssh$ ", t0));
+        det.observe_output(true, "ssh$ 0;43;16M", t0 + Duration::from_millis(30));
+        assert!(!det.take_trigger());
+
+        assert!(!det.record_mouse_sent(
+            b"\x1b[<0;43;16m",
+            false,
+            "ssh$ 0;43;16M",
+            t0 + Duration::from_millis(40)
+        ));
+        det.observe_output(
+            true,
+            "ssh$ 0;43;16M0;43;16m",
+            t0 + Duration::from_millis(70),
+        );
+        assert!(det.take_trigger());
+
+        // KeepEnabled suppresses further prompts until mouse mode leaves and re-enters.
+        det.apply_response(MouseRescueChoice::KeepEnabled);
+        assert!(!det.record_mouse_sent(b"\x1b[<64;43;16M", false, "ssh$ ", t0));
+        det.observe_output(true, "ssh$ 64;43;16M64;43;16M", t0);
+        assert!(!det.take_trigger());
+
+        det.sync_mode(false);
+        det.sync_mode(true);
+
+        // SGR burst (>=2 echoed copies in one output chunk) triggers immediately.
+        assert!(!det.record_mouse_sent(b"\x1b[<64;10;10M", false, "ssh$ ", t0));
+        det.observe_output(
+            true,
+            "ssh$ 64;10;10M64;10;10M",
+            t0 + Duration::from_millis(20),
+        );
+        assert!(det.take_trigger());
+
+        // Cancelled clears pending state without dismissing future triggers.
+        det.apply_response(MouseRescueChoice::Cancelled);
+
+        // Legacy X10 caps at 1 hit per probe and needs 2 separate probes.
+        assert!(!det.record_mouse_sent(b"\x1b[M K0", false, "ssh$ ", t0));
+        det.observe_output(true, "ssh$  K0 K0", t0 + Duration::from_millis(20));
+        assert!(!det.take_trigger());
+        assert!(!det.record_mouse_sent(
+            b"\x1b[M K1",
+            false,
+            "ssh$  K0 K0",
+            t0 + Duration::from_millis(30)
+        ));
+        det.observe_output(true, "ssh$  K0 K0 K1", t0 + Duration::from_millis(50));
+        assert!(det.take_trigger());
+        det.apply_response(MouseRescueChoice::Cancelled);
+
+        // Duplicate queued probes must NOT double-match a single echoed copy.
+        assert!(!det.record_mouse_sent(b"\x1b[<64;20;10M", false, "ssh$ ", t0));
+        assert!(!det.record_mouse_sent(
+            b"\x1b[<64;20;10M",
+            false,
+            "ssh$ ",
+            t0 + Duration::from_millis(10)
+        ));
+        det.observe_output(true, "ssh$ 64;20;10M", t0 + Duration::from_millis(30));
+        assert!(!det.take_trigger());
+        det.observe_output(
+            true,
+            "ssh$ 64;20;10M64;20;10M",
+            t0 + Duration::from_millis(50),
+        );
+        assert!(det.take_trigger());
+        det.apply_response(MouseRescueChoice::Cancelled);
+
+        // Active TUI that consumes sequences without echoing never triggers after probe TTL.
+        assert!(!det.record_mouse_sent(b"\x1b[<0;12;12M", false, "vim ", t0));
+        assert!(!det.record_mouse_sent(b"\x1b[<0;12;12m", false, "vim ", t0));
+        det.observe_output(
+            true,
+            "vim normal screen",
+            t0 + MOUSE_PROBE_TTL + Duration::from_millis(1),
+        );
+        assert!(!det.has_pending_probes());
+        assert!(!det.take_trigger());
+    }
+
+    #[test]
+    fn term_grid_echo_triggers_detector_and_disable_seq_clears_mouse_modes() {
+        let (pty_tx, _pty_rx) = mpsc::channel();
+        let proxy = TabEventProxy {
+            title: Arc::new(FairMutex::new("zsh".to_owned())),
+            default_title: "zsh".to_owned(),
+            pty_tx,
+            poller: Arc::new(Poller::new().expect("poller")),
+            exited: Arc::new(AtomicBool::new(false)),
+            wakeup: Arc::new(|| {}),
+            is_active_visible: Arc::new(AtomicBool::new(false)),
+            has_bell: Arc::new(AtomicBool::new(false)),
+            on_notify: Arc::new(|_| {}),
+            color_scheme: Arc::new(AtomicU8::new(ColorScheme::default().to_u8())),
+        };
+        let mut term = Term::new(
+            alacritty_terminal::term::Config::default(),
+            &TabDimensions::new(40, 4),
+            proxy,
+        );
+        let mut parser: Processor = Processor::new();
+
+        parser.advance(&mut term, b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
+        assert!(term.mode().intersects(TermMode::MOUSE_MODE));
+        assert!(term.mode().contains(TermMode::SGR_MOUSE));
+
+        let mut det = MouseStuckDetector::default();
+        let t0 = Instant::now();
+
+        let cw0 = grid_cursor_window_text(&term);
+        assert!(!det.record_mouse_sent(b"\x1b[<0;43;16M", false, &cw0, t0));
+        parser.advance(&mut term, b"\x070\x080;43;16M");
+        let cw1 = grid_cursor_window_text(&term);
+        det.observe_output(
+            term.mode().intersects(TermMode::MOUSE_MODE),
+            &cw1,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(!det.take_trigger());
+
+        assert!(!det.record_mouse_sent(
+            b"\x1b[<0;43;16m",
+            false,
+            &cw1,
+            t0 + Duration::from_millis(30)
+        ));
+        parser.advance(&mut term, b"\x070;43;16m");
+        let cw2 = grid_cursor_window_text(&term);
+        det.observe_output(
+            term.mode().intersects(TermMode::MOUSE_MODE),
+            &cw2,
+            t0 + Duration::from_millis(50),
+        );
+        assert!(det.take_trigger());
+
+        parser.advance(&mut term, DISABLE_MOUSE_MODES_SEQ);
+        assert!(!term.mode().intersects(TermMode::MOUSE_MODE));
+        assert!(!term.mode().contains(TermMode::SGR_MOUSE));
+    }
+
+    #[test]
+    fn replay_stored_lines_preserves_text_styles_and_cursor_position() {
+        let (pty_tx, _pty_rx) = mpsc::channel();
+        let proxy = TabEventProxy {
+            title: Arc::new(FairMutex::new("zsh".to_owned())),
+            default_title: "zsh".to_owned(),
+            pty_tx,
+            poller: Arc::new(Poller::new().expect("poller")),
+            exited: Arc::new(AtomicBool::new(false)),
+            wakeup: Arc::new(|| {}),
+            is_active_visible: Arc::new(AtomicBool::new(false)),
+            has_bell: Arc::new(AtomicBool::new(false)),
+            on_notify: Arc::new(|_| {}),
+            color_scheme: Arc::new(AtomicU8::new(ColorScheme::default().to_u8())),
+        };
+        let mut src = Term::new(
+            alacritty_terminal::term::Config::default(),
+            &TabDimensions::new(40, 6),
+            proxy.clone(),
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(
+            &mut src,
+            b"\x1b[1;31merr\x1b[0m \x1b[3;4;9;92mbright\x1b[0m\r\n\
+              \x1b[38;2;12;34;56;48;2;200;150;100mrgb\x1b[0m\r\n\
+              \x1b[7minv\x1b[0m \x1b[7;34minv_blue\x1b[0m\r\n",
+        );
+
+        let lines: Vec<StoredLine> = (0..3)
+            .map(|r| row_to_stored_line(&src.grid()[Line(r)], src.colors()))
+            .collect();
+
+        let mut dst = Term::new(
+            alacritty_terminal::term::Config::default(),
+            &TabDimensions::new(40, 6),
+            proxy,
+        );
+        replay_stored_lines(&mut dst, &lines);
+
+        for (r, expected) in lines.iter().enumerate() {
+            let actual = row_to_stored_line(&dst.grid()[Line(r as i32)], dst.colors());
+            assert_eq!(&actual, expected, "row {r}");
+        }
+        assert_eq!(dst.grid().cursor.point.line.0, 3);
+        assert_eq!(dst.grid().cursor.point.column.0, 0);
+    }
+
+    #[test]
+    fn restored_tail_stitches_seamlessly_with_cold_scrollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "bliq-restore-stitch-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("pane.lz4");
+
+        let total = CHUNK_SIZE + 10;
+        let mut saved_lines = Vec::with_capacity(total);
+        let mut cold_src = ColdScrollback::new().expect("cold");
+        for i in 0..total {
+            let text = format!("hist-{i}");
+            let line = StoredLine {
+                runs: vec![StyleRun {
+                    byte_len: text.len() as u32,
+                    style: CellStyle::default(),
+                }],
+                text,
+                wrapped: false,
+            };
+            saved_lines.push(line.clone());
+            if i < CHUNK_SIZE {
+                cold_src.push_line(line).expect("push");
+            }
+        }
+        cold_src
+            .snapshot(saved_lines.get(CHUNK_SIZE..).unwrap_or(&[]).to_vec())
+            .expect("snapshot")
+            .write_to(&path, u64::MAX)
+            .expect("write");
+
+        let rows = 5usize;
+        let tail_limit = rows - 1;
+        let mut cold = ColdScrollback::new().expect("cold");
+        let tail = cold
+            .load_saved_with_tail(&path, tail_limit)
+            .expect("load_saved_with_tail");
+        assert_eq!(tail.len(), tail_limit);
+
+        let (pty_tx, _pty_rx) = mpsc::channel();
+        let proxy = TabEventProxy {
+            title: Arc::new(FairMutex::new("zsh".to_owned())),
+            default_title: "zsh".to_owned(),
+            pty_tx,
+            poller: Arc::new(Poller::new().expect("poller")),
+            exited: Arc::new(AtomicBool::new(false)),
+            wakeup: Arc::new(|| {}),
+            is_active_visible: Arc::new(AtomicBool::new(false)),
+            has_bell: Arc::new(AtomicBool::new(false)),
+            on_notify: Arc::new(|_| {}),
+            color_scheme: Arc::new(AtomicU8::new(ColorScheme::default().to_u8())),
+        };
+        let mut term = Term::new(
+            alacritty_terminal::term::Config::default(),
+            &TabDimensions::new(40, rows),
+            proxy,
+        );
+        replay_stored_lines(&mut term, &tail);
+
+        let mut state = SharedTerminal {
+            term,
+            cold,
+            scroll_offset: 0,
+            last_scroll_up_at: None,
+            generation: 0,
+            mouse_stuck: MouseStuckDetector::default(),
+        };
+
+        let bottom = build_snapshot(&mut state, "zsh".to_owned(), false);
+        let first_tail_idx = total - tail_limit;
+        for (row_idx, expected_idx) in (first_tail_idx..total).enumerate() {
+            assert_eq!(
+                bottom.lines.get(row_idx).map(|l| l.text.as_str()),
+                Some(format!("hist-{expected_idx}").as_str())
+            );
+        }
+        assert_eq!(
+            bottom.lines.get(tail_limit).map(|l| l.text.as_str()),
+            Some("")
+        );
+        assert_eq!(bottom.cursor.map(|c| (c.row, c.col)), Some((tail_limit, 0)));
+
+        // Scrolling up by 1 line reveals the exact preceding line from cold with no gap/duplicate.
+        state.scroll_offset = 1;
+        let scrolled = build_snapshot(&mut state, "zsh".to_owned(), false);
+        assert_eq!(
+            scrolled.lines.first().map(|l| l.text.as_str()),
+            Some(format!("hist-{}", first_tail_idx - 1).as_str())
+        );
+        assert_eq!(
+            scrolled.lines.get(1).map(|l| l.text.as_str()),
+            Some(format!("hist-{first_tail_idx}").as_str())
+        );
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn replay_stored_lines_sanitizes_control_sequences() {
+        let (pty_tx, _pty_rx) = mpsc::channel();
+        let title = Arc::new(FairMutex::new("zsh".to_owned()));
+        let proxy = TabEventProxy {
+            title: Arc::clone(&title),
+            default_title: "zsh".to_owned(),
+            pty_tx,
+            poller: Arc::new(Poller::new().expect("poller")),
+            exited: Arc::new(AtomicBool::new(false)),
+            wakeup: Arc::new(|| {}),
+            is_active_visible: Arc::new(AtomicBool::new(false)),
+            has_bell: Arc::new(AtomicBool::new(false)),
+            on_notify: Arc::new(|_| {}),
+            color_scheme: Arc::new(AtomicU8::new(ColorScheme::default().to_u8())),
+        };
+        let mut term = Term::new(
+            alacritty_terminal::term::Config::default(),
+            &TabDimensions::new(40, 4),
+            proxy,
+        );
+
+        let benign = "kept";
+        let payload = "a\x1b[2Jb\x1b]0;evil\x07c";
+        let lines = vec![
+            StoredLine {
+                runs: vec![StyleRun {
+                    byte_len: benign.len() as u32,
+                    style: CellStyle::default(),
+                }],
+                text: benign.to_owned(),
+                wrapped: false,
+            },
+            StoredLine {
+                runs: vec![StyleRun {
+                    byte_len: payload.len() as u32,
+                    style: CellStyle::default(),
+                }],
+                text: payload.to_owned(),
+                wrapped: false,
+            },
+        ];
+
+        replay_stored_lines(&mut term, &lines);
+        assert_eq!(title.lock().as_str(), "zsh");
+        let row0 = row_to_stored_line(&term.grid()[Line(0)], term.colors());
+        let row1 = row_to_stored_line(&term.grid()[Line(1)], term.colors());
+        assert_eq!(row0.text, "kept");
+        assert_eq!(row1.text, "a [2Jb ]0;evil c");
     }
 }
