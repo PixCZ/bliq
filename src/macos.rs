@@ -22,6 +22,11 @@ use objc2_app_kit::{
     NSPopUpMenuWindowLevel, NSRunningApplication, NSScreen, NSView, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
+use objc2_core_foundation::{CFDictionary, CFNumber, CFString, CFType};
+use objc2_core_graphics::{
+    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGWindowBounds, kCGWindowLayer,
+};
 use objc2_foundation::{
     NSArray, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLBookmarkCreationOptions, NSURLPathKey,
 };
@@ -894,7 +899,7 @@ fn position_on_cursor_screen(window: &NSWindow, mtm: MainThreadMarker, height_ra
         return;
     };
 
-    let visible = screen.visibleFrame();
+    let visible = fullscreen_window_frame(&screen, mtm).unwrap_or_else(|| screen.visibleFrame());
     let width = visible.size.width;
     let height = (visible.size.height * f64::from(height_ratio))
         .round()
@@ -908,6 +913,52 @@ fn position_on_cursor_screen(window: &NSWindow, mtm: MainThreadMarker, height_ra
         return;
     }
     window.setFrame_display(target, true);
+}
+
+/// Frame of another app's fullscreen window on `screen`, so the drop-down covers it exactly.
+/// `visibleFrame` keeps reserving the menu bar and Dock that a fullscreen Space hides, and AppKit
+/// offers no fullscreen-Space query; the on-screen window list does (bounds need no permission).
+fn fullscreen_window_frame(screen: &NSScreen, mtm: MainThreadMarker) -> Option<NSRect> {
+    let windows = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        0,
+    )?;
+    // SAFETY: `CGWindowListCopyWindowInfo` returns an array of window-info dictionaries keyed by
+    // `CFString`s.
+    let windows = unsafe { windows.cast_unchecked::<CFDictionary<CFString, CFType>>() };
+    // SAFETY: `kCGWindowLayer` / `kCGWindowBounds` are immutable CoreGraphics constants.
+    let (layer_key, bounds_key) = unsafe { (kCGWindowLayer, kCGWindowBounds) };
+    let (frame, visible) = (screen.frame(), screen.visibleFrame());
+    // CG bounds are top-left based on the primary display, the screen whose AppKit origin is 0,0.
+    let primary_height = NSScreen::screens(mtm)
+        .iter()
+        .next()
+        .map(|s| s.frame().size.height)?;
+    windows.iter().find_map(|info| {
+        let layer = info.get(layer_key)?.downcast_ref::<CFNumber>()?.as_i64()?;
+        let bounds = info.get(bounds_key)?;
+        let mut cg = NSRect::ZERO;
+        // SAFETY: `cg` is a valid out-pointer; a non-dictionary value just returns `false`.
+        let parsed = unsafe {
+            CGRectMakeWithDictionaryRepresentation(bounds.downcast_ref::<CFDictionary>(), &mut cg)
+        };
+        let window = cg_to_appkit(cg, primary_height);
+        (parsed && layer == 0 && is_fullscreen_frame(window, frame, visible)).then_some(window)
+    })
+}
+
+fn cg_to_appkit(rect: NSRect, primary_height: f64) -> NSRect {
+    let y = primary_height - rect.origin.y - rect.size.height;
+    NSRect::new(NSPoint::new(rect.origin.x, y), rect.size)
+}
+
+/// A fullscreen window spans the screen's width from its bottom edge and reaches past the visible
+/// area (into the Dock or menu bar strip); on notched displays it stops below the notch.
+fn is_fullscreen_frame(window: NSRect, screen: NSRect, visible: NSRect) -> bool {
+    (window.origin.x - screen.origin.x).abs() < FRAME_EPSILON
+        && (window.origin.y - screen.origin.y).abs() < FRAME_EPSILON
+        && (window.size.width - screen.size.width).abs() < FRAME_EPSILON
+        && window.size.height > visible.size.height + FRAME_EPSILON
 }
 
 fn frames_match(a: NSRect, b: NSRect) -> bool {
@@ -1642,6 +1693,35 @@ fn xml_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_fullscreen_windows_but_not_zoomed_ones() {
+        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let screen = rect(0.0, 0.0, 3440.0, 1440.0);
+        // Dock at the bottom (89 pt) and menu bar at the top (30 pt).
+        let visible = rect(0.0, 89.0, 3440.0, 1321.0);
+
+        assert!(is_fullscreen_frame(screen, screen, visible));
+        // Notched display: the fullscreen app stops below the notch.
+        assert!(is_fullscreen_frame(
+            rect(0.0, 0.0, 3440.0, 1408.0),
+            screen,
+            visible
+        ));
+        // A zoomed window fills only the visible area.
+        assert!(!is_fullscreen_frame(visible, screen, visible));
+        assert!(!is_fullscreen_frame(
+            rect(0.0, 0.0, 1720.0, 1440.0),
+            screen,
+            visible
+        ));
+
+        // CG top-left coordinates: a window at the top of a 1440 pt primary display.
+        assert_eq!(
+            cg_to_appkit(rect(0.0, 0.0, 3440.0, 30.0), 1440.0),
+            rect(0.0, 1410.0, 3440.0, 30.0)
+        );
+    }
 
     #[test]
     fn menu_symbols_resolve_to_system_images() {

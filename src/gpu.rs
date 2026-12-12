@@ -14,7 +14,8 @@ pub struct QuadInstance {
     pub uv_min: [f32; 2],
     pub uv_max: [f32; 2],
     pub color: [f32; 4],
-    /// `0` = solid rect, `1` = monochrome glyph tinted by `color`, `2` = full-color glyph.
+    /// `0` = solid rect, `1` = monochrome glyph tinted by `color`, `2` = full-color glyph,
+    /// `3` = undercurl sine wave, `4` = dotted underline, `5` = dashed underline.
     pub flags: u32,
     pub _pad: [u32; 3],
 }
@@ -75,11 +76,30 @@ fn vs_main(in: VsIn) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let tex = textureSample(atlas_tex, atlas_samp, in.uv);
+    let duv_y = fwidth(in.uv.y);
     if in.flags == 0u {
         return vec4<f32>(in.color.rgb * in.color.a, in.color.a);
     }
     if in.flags == 1u {
         let a = in.color.a * tex.a;
+        return vec4<f32>(in.color.rgb * a, a);
+    }
+    if in.flags == 3u {
+        let wave_y = 0.5 + 0.30 * sin(in.uv.x * 6.2831853);
+        let dy = abs(in.uv.y - wave_y);
+        let fw = max(duv_y, 0.08);
+        let cov = 1.0 - smoothstep(0.16 - fw * 0.5, 0.16 + fw * 0.5, dy);
+        let a = in.color.a * cov;
+        return vec4<f32>(in.color.rgb * a, a);
+    }
+    if in.flags == 4u {
+        let cov = select(0.0, 1.0, fract(in.uv.x) < 0.45);
+        let a = in.color.a * cov;
+        return vec4<f32>(in.color.rgb * a, a);
+    }
+    if in.flags == 5u {
+        let cov = select(0.0, 1.0, fract(in.uv.x) < 0.60);
+        let a = in.color.a * cov;
         return vec4<f32>(in.color.rgb * a, a);
     }
     return vec4<f32>(tex.rgb * in.color.a, tex.a * in.color.a);
@@ -435,6 +455,31 @@ impl GpuState {
             uv_max: [0.0, 0.0],
             color,
             flags: 0,
+            _pad: [0; 3],
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pattern rect forwards quad geometry, horizontal cycle count, color, and shader mode"
+    )]
+    pub fn push_pattern_rect(
+        instances: &mut Vec<QuadInstance>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cycles_x: f32,
+        color: [f32; 4],
+        flags: u32,
+    ) {
+        instances.push(QuadInstance {
+            pos_px: [x, y],
+            size_px: [w, h],
+            uv_min: [0.0, 0.0],
+            uv_max: [cycles_x, 1.0],
+            color,
+            flags,
             _pad: [0; 3],
         });
     }
@@ -935,6 +980,21 @@ mod tests {
         assert_eq!(instances[0].pos_px, [10.0, 20.0]);
         assert_eq!(instances[0].size_px, [30.0, 40.0]);
         assert_eq!(instances[0].flags, 0);
+
+        GpuState::push_pattern_rect(
+            &mut instances,
+            0.0,
+            10.0,
+            24.0,
+            4.0,
+            3.0,
+            [1.0, 0.0, 0.0, 1.0],
+            3,
+        );
+        assert_eq!(instances.len(), 2);
+        assert_eq!(instances[1].uv_min, [0.0, 0.0]);
+        assert_eq!(instances[1].uv_max, [3.0, 1.0]);
+        assert_eq!(instances[1].flags, 3);
     }
 
     #[test]

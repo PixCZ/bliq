@@ -18,7 +18,7 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
@@ -259,6 +259,8 @@ pub struct QuakeApp {
     first_frame_done: bool,
     atlas_retry_done: bool,
     surface_retry_done: bool,
+    started_at: Instant,
+    next_progress_frame: Option<Instant>,
 }
 
 impl QuakeApp {
@@ -330,6 +332,8 @@ impl QuakeApp {
             first_frame_done: false,
             atlas_retry_done: false,
             surface_retry_done: false,
+            started_at: Instant::now(),
+            next_progress_frame: None,
         }
     }
 
@@ -1322,6 +1326,7 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
                 self.sync_visibility_and_prune();
                 self.check_stuck_mouse_prompt();
                 if self.is_window_visible() {
+                    self.update_hovered_link();
                     self.request_redraw();
                 }
             }
@@ -1516,6 +1521,26 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
                 self.render_frame();
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.is_window_visible() && self.tabs.has_indeterminate_progress() {
+            let now = Instant::now();
+            let frame_interval = Duration::from_millis(33);
+            let deadline = match self.next_progress_frame {
+                Some(next) if now < next => next,
+                _ => {
+                    self.request_redraw();
+                    let next = now + frame_interval;
+                    self.next_progress_frame = Some(next);
+                    next
+                }
+            };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else {
+            self.next_progress_frame = None;
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }

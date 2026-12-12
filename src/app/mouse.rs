@@ -9,7 +9,7 @@ use winit::window::CursorIcon;
 use crate::keymap::{self, MouseButton, MouseEventKind};
 #[cfg(target_os = "macos")]
 use crate::macos;
-use crate::terminal::PaneSide;
+use crate::terminal::{PaneSide, PointerShape};
 
 use super::QuakeApp;
 use super::input::to_keymap_mods;
@@ -86,6 +86,7 @@ impl QuakeApp {
         let mut next = None;
         let mut in_terminal = false;
         let mut mouse_reporting = false;
+        let mut pane_cursor = None;
 
         if self.is_window_visible()
             && !self.dragging_selection
@@ -101,6 +102,7 @@ impl QuakeApp {
                 let mods = to_keymap_mods(self.modifiers);
                 if let Some(tab) = self.tabs.active_pane_mut(hovered.side) {
                     mouse_reporting = tab.mode().intersects(TermMode::MOUSE_MODE) && !mods.shift;
+                    pane_cursor = tab.pointer_shape();
                     if self.modifiers.super_key()
                         && in_terminal
                         && !over_ui
@@ -120,13 +122,14 @@ impl QuakeApp {
         if let Some(w) = &self.window {
             let [px, py] = self.cursor_px;
             let over_ui = self.hit_rects.iter().any(|r| r.contains(px, py));
-            let icon = if self.hovered_link.is_some() || (in_terminal && over_ui) {
-                CursorIcon::Pointer
-            } else if !in_terminal || mouse_reporting {
-                CursorIcon::Default
-            } else {
-                CursorIcon::Text
-            };
+            let icon = resolve_cursor_icon(
+                in_terminal,
+                over_ui,
+                self.hovered_link.is_some(),
+                self.modifiers.shift_key(),
+                mouse_reporting,
+                pane_cursor,
+            );
             w.set_cursor(icon);
         }
     }
@@ -457,6 +460,68 @@ impl QuakeApp {
     }
 }
 
+fn pointer_shape_to_cursor_icon(shape: PointerShape) -> CursorIcon {
+    match shape {
+        PointerShape::Default => CursorIcon::Default,
+        PointerShape::ContextMenu => CursorIcon::ContextMenu,
+        PointerShape::Help => CursorIcon::Help,
+        PointerShape::Pointer => CursorIcon::Pointer,
+        PointerShape::Progress => CursorIcon::Progress,
+        PointerShape::Wait => CursorIcon::Wait,
+        PointerShape::Cell => CursorIcon::Cell,
+        PointerShape::Crosshair => CursorIcon::Crosshair,
+        PointerShape::Text => CursorIcon::Text,
+        PointerShape::VerticalText => CursorIcon::VerticalText,
+        PointerShape::Alias => CursorIcon::Alias,
+        PointerShape::Copy => CursorIcon::Copy,
+        PointerShape::Move => CursorIcon::Move,
+        PointerShape::NoDrop => CursorIcon::NoDrop,
+        PointerShape::NotAllowed => CursorIcon::NotAllowed,
+        PointerShape::Grab => CursorIcon::Grab,
+        PointerShape::Grabbing => CursorIcon::Grabbing,
+        PointerShape::EResize => CursorIcon::EResize,
+        PointerShape::NResize => CursorIcon::NResize,
+        PointerShape::NeResize => CursorIcon::NeResize,
+        PointerShape::NwResize => CursorIcon::NwResize,
+        PointerShape::SResize => CursorIcon::SResize,
+        PointerShape::SeResize => CursorIcon::SeResize,
+        PointerShape::SwResize => CursorIcon::SwResize,
+        PointerShape::WResize => CursorIcon::WResize,
+        PointerShape::EwResize => CursorIcon::EwResize,
+        PointerShape::NsResize => CursorIcon::NsResize,
+        PointerShape::NeswResize => CursorIcon::NeswResize,
+        PointerShape::NwseResize => CursorIcon::NwseResize,
+        PointerShape::ColResize => CursorIcon::ColResize,
+        PointerShape::RowResize => CursorIcon::RowResize,
+        PointerShape::AllScroll => CursorIcon::AllScroll,
+        PointerShape::ZoomIn => CursorIcon::ZoomIn,
+        PointerShape::ZoomOut => CursorIcon::ZoomOut,
+    }
+}
+
+fn resolve_cursor_icon(
+    in_terminal: bool,
+    over_ui: bool,
+    has_hovered_link: bool,
+    shift_held: bool,
+    mouse_reporting: bool,
+    pane_cursor: Option<PointerShape>,
+) -> CursorIcon {
+    if has_hovered_link || (in_terminal && over_ui) {
+        CursorIcon::Pointer
+    } else if !in_terminal {
+        CursorIcon::Default
+    } else if shift_held {
+        CursorIcon::Text
+    } else if let Some(shape) = pane_cursor {
+        pointer_shape_to_cursor_icon(shape)
+    } else if mouse_reporting {
+        CursorIcon::Default
+    } else {
+        CursorIcon::Text
+    }
+}
+
 fn should_report_mouse_input(
     mouse_mode: bool,
     shift: bool,
@@ -521,5 +586,56 @@ mod tests {
         assert!(!should_report_mouse_input(true, false, false, true, false));
         // Pressing Shift mid-drag in a TUI still delivers the matching release event to the TUI.
         assert!(should_report_mouse_input(true, true, false, false, true));
+    }
+
+    #[test]
+    fn cursor_icon_respects_osc22_links_and_shift_override() {
+        // Hovered link and overlay UI always win.
+        assert_eq!(
+            resolve_cursor_icon(true, false, true, false, true, Some(PointerShape::Wait)),
+            CursorIcon::Pointer
+        );
+        assert_eq!(
+            resolve_cursor_icon(true, true, false, false, false, Some(PointerShape::Text)),
+            CursorIcon::Pointer
+        );
+        // Outside terminal area (tab bar) stays Default even with OSC 22 active.
+        assert_eq!(
+            resolve_cursor_icon(false, false, false, false, false, Some(PointerShape::Wait)),
+            CursorIcon::Default
+        );
+        // Holding Shift forces text-selection I-beam over OSC 22 & mouse reporting.
+        assert_eq!(
+            resolve_cursor_icon(
+                true,
+                false,
+                false,
+                true,
+                true,
+                Some(PointerShape::ColResize)
+            ),
+            CursorIcon::Text
+        );
+        // Otherwise OSC 22 shape is applied.
+        assert_eq!(
+            resolve_cursor_icon(
+                true,
+                false,
+                false,
+                false,
+                true,
+                Some(PointerShape::ColResize)
+            ),
+            CursorIcon::ColResize
+        );
+        // Fallback without OSC 22: Default when mouse reporting, Text otherwise.
+        assert_eq!(
+            resolve_cursor_icon(true, false, false, false, true, None),
+            CursorIcon::Default
+        );
+        assert_eq!(
+            resolve_cursor_icon(true, false, false, false, false, None),
+            CursorIcon::Text
+        );
     }
 }

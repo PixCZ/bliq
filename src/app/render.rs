@@ -6,8 +6,8 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use crate::config::ColorPalette;
 use crate::glyphs::{CellMetrics, GlyphKey};
 use crate::gpu::{GpuState, QuadInstance};
-use crate::scrollback::{CellStyle, RgbColor, StoredColor};
-use crate::terminal::{PaneSide, SearchMatch, TerminalSnapshot};
+use crate::scrollback::{CellStyle, RgbColor, StoredColor, UnderlineStyle};
+use crate::terminal::{PaneSide, SearchMatch, TabProgress, TerminalSnapshot};
 
 use super::{HitRect, PaneRect, PendingClose, QuakeApp, UiAction, ViewportLayout};
 
@@ -298,6 +298,74 @@ impl QuakeApp {
             };
 
             GpuState::push_rect(&mut self.instances, cursor_x, btn_y, tab_w, btn_h, fill);
+            if summary.progress != TabProgress::None {
+                let prog_h = (2.5 * scale).round().max(2.0);
+                let prog_y = btn_y + btn_h - prog_h;
+                GpuState::push_rect(
+                    &mut self.instances,
+                    cursor_x,
+                    prog_y,
+                    tab_w,
+                    prog_h,
+                    [1.0, 1.0, 1.0, 0.10],
+                );
+                match summary.progress {
+                    TabProgress::None => {}
+                    TabProgress::Normal(pct) => {
+                        let w = tab_w * (f32::from(pct) / 100.0);
+                        if w > 0.0 {
+                            GpuState::push_rect(
+                                &mut self.instances,
+                                cursor_x,
+                                prog_y,
+                                w,
+                                prog_h,
+                                triple_rgba(pal.selection_bg, 0.95),
+                            );
+                        }
+                    }
+                    TabProgress::Error(pct) => {
+                        let w = tab_w * (f32::from(pct) / 100.0);
+                        if w > 0.0 {
+                            GpuState::push_rect(
+                                &mut self.instances,
+                                cursor_x,
+                                prog_y,
+                                w,
+                                prog_h,
+                                [0.90, 0.30, 0.28, 0.95],
+                            );
+                        }
+                    }
+                    TabProgress::Paused(pct) => {
+                        let w = tab_w * (f32::from(pct) / 100.0);
+                        if w > 0.0 {
+                            GpuState::push_rect(
+                                &mut self.instances,
+                                cursor_x,
+                                prog_y,
+                                w,
+                                prog_h,
+                                [0.95, 0.72, 0.20, 0.95],
+                            );
+                        }
+                    }
+                    TabProgress::Indeterminate => {
+                        let seg_w = (tab_w * 0.30).max(8.0 * scale).min(tab_w);
+                        let t = (self.started_at.elapsed().as_secs_f32() * 0.85).fract();
+                        let pos = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
+                        let seg_x = cursor_x + (tab_w - seg_w) * pos;
+                        GpuState::push_rect(
+                            &mut self.instances,
+                            seg_x,
+                            prog_y,
+                            seg_w,
+                            prog_h,
+                            triple_rgba(pal.selection_bg, 0.90),
+                        );
+                    }
+                }
+            }
             let label_end_x = gpu.push_text(
                 &mut self.instances,
                 &label,
@@ -557,18 +625,24 @@ fn render_pane(
                 char_col = char_col.saturating_add(w);
             }
 
-            if visible_cols > 0 && (run.style.underline || run.style.strikeout) {
+            if visible_cols > 0 && (run.style.underline.is_some() || run.style.strikeout) {
                 let lx = pane.x + (run_start_col as f32) * theme.cell_w;
                 let lw = (visible_cols as f32) * theme.cell_w;
                 let thick = theme.scale.max(1.0);
-                if run.style.underline {
-                    GpuState::push_rect(
+                if run.style.underline.is_some() {
+                    let ul_color = run
+                        .style
+                        .underline_color
+                        .resolve(theme.palette)
+                        .map_or(fg, |c| rgb_to_rgba(c, fg[3]));
+                    push_underline(
                         instances,
+                        run.style.underline,
                         lx,
-                        row_y + theme.cell_h - thick - 1.0,
+                        row_y,
                         lw,
-                        thick,
-                        fg,
+                        theme,
+                        ul_color,
                     );
                 }
                 if run.style.strikeout {
@@ -1265,6 +1339,55 @@ pub(super) fn px_to_pane_cell(
         Side::Right
     };
     (col, row, side)
+}
+
+fn push_underline(
+    instances: &mut Vec<QuadInstance>,
+    style: UnderlineStyle,
+    lx: f32,
+    row_y: f32,
+    lw: f32,
+    theme: &PaneRenderTheme,
+    ul_color: [f32; 4],
+) {
+    let thick = theme.scale.max(1.0);
+    match style {
+        UnderlineStyle::None => {}
+        UnderlineStyle::Single => {
+            GpuState::push_rect(
+                instances,
+                lx,
+                row_y + theme.cell_h - thick - 1.0,
+                lw,
+                thick,
+                ul_color,
+            );
+        }
+        UnderlineStyle::Double => {
+            let y_bot = row_y + theme.cell_h - thick;
+            let y_top = (y_bot - 2.0 * thick).max(row_y + theme.cell_h * 0.6);
+            GpuState::push_rect(instances, lx, y_bot, lw, thick, ul_color);
+            GpuState::push_rect(instances, lx, y_top, lw, thick, ul_color);
+        }
+        UnderlineStyle::Curly => {
+            let curl_h = (3.5 * thick)
+                .min(theme.cell_h * 0.35)
+                .max(3.0 * theme.scale);
+            let y = row_y + theme.cell_h - curl_h;
+            let cycles = lw / theme.cell_w.max(4.0);
+            GpuState::push_pattern_rect(instances, lx, y, lw, curl_h, cycles, ul_color, 3);
+        }
+        UnderlineStyle::Dotted => {
+            let period = (thick * 2.5).max(3.0);
+            let y = row_y + theme.cell_h - thick - 1.0;
+            GpuState::push_pattern_rect(instances, lx, y, lw, thick, lw / period, ul_color, 4);
+        }
+        UnderlineStyle::Dashed => {
+            let period = theme.cell_w.max(6.0);
+            let y = row_y + theme.cell_h - thick - 1.0;
+            GpuState::push_pattern_rect(instances, lx, y, lw, thick, lw / period, ul_color, 5);
+        }
+    }
 }
 
 fn style_fg_rgba(style: &CellStyle, fg_default: [f32; 4], palette: &ColorPalette) -> [f32; 4] {

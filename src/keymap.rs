@@ -32,12 +32,29 @@ pub struct Modifiers {
     pub cmd: bool,
 }
 
+/// Kitty keyboard protocol progressive enhancement flags (`CSI > flags u`).
+pub const KITTY_DISAMBIGUATE: u8 = 1 << 0;
+pub const KITTY_REPORT_EVENTS: u8 = 1 << 1;
+pub const KITTY_REPORT_ALTERNATE: u8 = 1 << 2;
+pub const KITTY_REPORT_ALL_KEYS: u8 = 1 << 3;
+pub const KITTY_REPORT_TEXT: u8 = 1 << 4;
+
+/// Key event transition for Kitty keyboard protocol (`REPORT_EVENT_TYPES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyEventType {
+    #[default]
+    Press,
+    Repeat,
+    Release,
+}
+
 /// Active terminal mode flags that affect key encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TermKeyMode {
     pub app_cursor: bool,
     pub bracketed_paste: bool,
     pub alt_screen: bool,
+    pub kitty_flags: u8,
 }
 
 /// User-configurable keymap options.
@@ -170,6 +187,44 @@ pub fn translate_key(
     has_selection: bool,
     opts: KeymapOptions,
 ) -> KeyAction {
+    translate_key_event(
+        key,
+        mods,
+        mode,
+        has_selection,
+        opts,
+        KeyEventType::Press,
+        None,
+    )
+}
+
+/// Translates a logical key press, repeat, or release event into a terminal byte sequence or UI action.
+pub fn translate_key_event(
+    key: Key,
+    mods: Modifiers,
+    mode: TermKeyMode,
+    has_selection: bool,
+    opts: KeymapOptions,
+    event_type: KeyEventType,
+    text: Option<&str>,
+) -> KeyAction {
+    let effective_mods = match opts.keymap_profile {
+        KeymapProfile::LinuxSwapped => Modifiers {
+            ctrl: mods.cmd,
+            cmd: mods.ctrl,
+            alt: mods.alt,
+            shift: mods.shift,
+        },
+        KeymapProfile::Macos | KeymapProfile::Linux => mods,
+    };
+
+    if event_type == KeyEventType::Release {
+        if (mode.kitty_flags & KITTY_REPORT_EVENTS) == 0 {
+            return KeyAction::None;
+        }
+        return translate_kitty_key(key, effective_mods, mode, event_type, text);
+    }
+
     match opts.keymap_profile {
         KeymapProfile::Macos => {
             if let Some(action) = translate_macos_shortcut(key, mods, mode, has_selection, opts) {
@@ -178,7 +233,6 @@ pub fn translate_key(
             if mods.cmd {
                 return translate_cmd_editing(key, mods, false);
             }
-            translate_terminal_key(key, mods, mode)
         }
         KeymapProfile::Linux => {
             if let Some(action) =
@@ -189,26 +243,23 @@ pub fn translate_key(
             if mods.cmd {
                 return translate_cmd_editing(key, mods, true);
             }
-            translate_terminal_key(key, mods, mode)
         }
         KeymapProfile::LinuxSwapped => {
-            // Un-swap macOS's `Ctrl <-> Cmd` remapping back to physical Linux modifiers.
-            let linux_mods = Modifiers {
-                ctrl: mods.cmd,
-                cmd: mods.ctrl,
-                alt: mods.alt,
-                shift: mods.shift,
-            };
             if let Some(action) =
-                translate_linux_swapped_shortcut(key, linux_mods, mode, has_selection)
+                translate_linux_swapped_shortcut(key, effective_mods, mode, has_selection)
             {
                 return action;
             }
-            if linux_mods.cmd {
+            if effective_mods.cmd {
                 return KeyAction::None;
             }
-            translate_terminal_key(key, linux_mods, mode)
         }
+    }
+
+    if mode.kitty_flags != 0 {
+        translate_kitty_key(key, effective_mods, mode, event_type, text)
+    } else {
+        translate_terminal_key(key, effective_mods, mode)
     }
 }
 
@@ -498,6 +549,241 @@ fn translate_cmd_editing(key: Key, mods: Modifiers, cmd_d_sends_eof: bool) -> Ke
         Key::Char('d' | 'D') if cmd_d_sends_eof => KeyAction::SendBytes(vec![0x04]),
         Key::Char('z' | 'Z') => KeyAction::SendBytes(vec![0x1f]),
         _ => KeyAction::None,
+    }
+}
+
+fn translate_kitty_key(
+    key: Key,
+    mods: Modifiers,
+    mode: TermKeyMode,
+    event_type: KeyEventType,
+    text: Option<&str>,
+) -> KeyAction {
+    let mod_bits = u8::from(mods.shift)
+        | (u8::from(mods.alt) << 1)
+        | (u8::from(mods.ctrl) << 2)
+        | (u8::from(mods.cmd) << 3);
+    let mod_param = 1 + mod_bits;
+
+    let report_ev =
+        (mode.kitty_flags & KITTY_REPORT_EVENTS) != 0 && event_type != KeyEventType::Press;
+    let mod_part: Option<String> = if mod_param == 1 && !report_ev {
+        None
+    } else if report_ev {
+        let ev_code = match event_type {
+            KeyEventType::Press => 1,
+            KeyEventType::Repeat => 2,
+            KeyEventType::Release => 3,
+        };
+        Some(format!("{mod_param}:{ev_code}"))
+    } else {
+        Some(mod_param.to_string())
+    };
+
+    let disambiguate = (mode.kitty_flags & KITTY_DISAMBIGUATE) != 0;
+    let report_all = (mode.kitty_flags & KITTY_REPORT_ALL_KEYS) != 0;
+    let report_alt = (mode.kitty_flags & KITTY_REPORT_ALTERNATE) != 0;
+    let report_text = (mode.kitty_flags & KITTY_REPORT_TEXT) != 0;
+
+    match key {
+        Key::Escape => {
+            if disambiguate || report_all || mod_part.is_some() {
+                KeyAction::SendBytes(kitty_csi_u(27, mod_part.as_deref(), None))
+            } else {
+                KeyAction::SendBytes(vec![0x1b])
+            }
+        }
+        Key::Enter => {
+            if mod_part.is_some() || report_all {
+                KeyAction::SendBytes(kitty_csi_u(13, mod_part.as_deref(), None))
+            } else {
+                KeyAction::SendBytes(vec![b'\r'])
+            }
+        }
+        Key::Tab => {
+            if mod_part.is_some() || report_all {
+                KeyAction::SendBytes(kitty_csi_u(9, mod_part.as_deref(), None))
+            } else {
+                KeyAction::SendBytes(vec![b'\t'])
+            }
+        }
+        Key::Backspace => {
+            if mod_part.is_some() || report_all {
+                KeyAction::SendBytes(kitty_csi_u(127, mod_part.as_deref(), None))
+            } else {
+                KeyAction::SendBytes(vec![0x7f])
+            }
+        }
+        Key::Up => KeyAction::SendBytes(kitty_cursor(
+            b'A',
+            mod_part.as_deref(),
+            mode.app_cursor,
+            report_all,
+        )),
+        Key::Down => KeyAction::SendBytes(kitty_cursor(
+            b'B',
+            mod_part.as_deref(),
+            mode.app_cursor,
+            report_all,
+        )),
+        Key::Right => KeyAction::SendBytes(kitty_cursor(
+            b'C',
+            mod_part.as_deref(),
+            mode.app_cursor,
+            report_all,
+        )),
+        Key::Left => KeyAction::SendBytes(kitty_cursor(
+            b'D',
+            mod_part.as_deref(),
+            mode.app_cursor,
+            report_all,
+        )),
+        Key::Home => KeyAction::SendBytes(kitty_cursor(
+            b'H',
+            mod_part.as_deref(),
+            mode.app_cursor,
+            report_all,
+        )),
+        Key::End => KeyAction::SendBytes(kitty_cursor(
+            b'F',
+            mod_part.as_deref(),
+            mode.app_cursor,
+            report_all,
+        )),
+        Key::Insert => KeyAction::SendBytes(kitty_csi_tilde(2, mod_part.as_deref())),
+        Key::Delete => KeyAction::SendBytes(kitty_csi_tilde(3, mod_part.as_deref())),
+        Key::PageUp => KeyAction::SendBytes(kitty_csi_tilde(5, mod_part.as_deref())),
+        Key::PageDown => KeyAction::SendBytes(kitty_csi_tilde(6, mod_part.as_deref())),
+        Key::F(n) => translate_kitty_fn_key(n, mod_part.as_deref(), disambiguate, report_all),
+        Key::Char(c) => {
+            if event_type == KeyEventType::Release && !report_all && mod_bits == 0 {
+                return KeyAction::None;
+            }
+            if !mods.ctrl && !mods.alt && !mods.cmd && !report_all {
+                if let Some(t) = text.filter(|t| !t.is_empty()) {
+                    return KeyAction::SendBytes(t.as_bytes().to_vec());
+                }
+                let mut buf = [0u8; 4];
+                return KeyAction::SendBytes(c.encode_utf8(&mut buf).as_bytes().to_vec());
+            }
+
+            let (base, shifted) = if mods.shift && c.is_ascii_uppercase() {
+                (c.to_ascii_lowercase(), Some(c))
+            } else {
+                (c, None)
+            };
+            let mut key_field = (base as u32).to_string();
+            if report_alt && let Some(sh) = shifted {
+                key_field.push(':');
+                key_field.push_str(&(sh as u32).to_string());
+            }
+
+            let assoc_text =
+                if report_text && event_type != KeyEventType::Release && !mods.ctrl && !mods.cmd {
+                    let mut cps = Vec::new();
+                    if let Some(t) = text.filter(|t| !t.is_empty()) {
+                        for ch in t.chars().filter(|ch| !ch.is_control()) {
+                            cps.push((ch as u32).to_string());
+                        }
+                    } else if !mods.alt && !c.is_control() {
+                        cps.push((c as u32).to_string());
+                    }
+                    (!cps.is_empty()).then(|| cps.join(":"))
+                } else {
+                    None
+                };
+
+            let mut seq = format!("\x1b[{key_field}");
+            if let Some(mp) = mod_part.as_deref() {
+                seq.push(';');
+                seq.push_str(mp);
+                if let Some(txt) = assoc_text {
+                    seq.push(';');
+                    seq.push_str(&txt);
+                }
+            } else if let Some(txt) = assoc_text {
+                seq.push_str(";1;");
+                seq.push_str(&txt);
+            }
+            seq.push('u');
+            KeyAction::SendBytes(seq.into_bytes())
+        }
+    }
+}
+
+fn kitty_csi_u(code: u32, mod_part: Option<&str>, assoc_text: Option<&str>) -> Vec<u8> {
+    let mut seq = format!("\x1b[{code}");
+    if let Some(mp) = mod_part {
+        seq.push(';');
+        seq.push_str(mp);
+        if let Some(txt) = assoc_text {
+            seq.push(';');
+            seq.push_str(txt);
+        }
+    } else if let Some(txt) = assoc_text {
+        seq.push_str(";1;");
+        seq.push_str(txt);
+    }
+    seq.push('u');
+    seq.into_bytes()
+}
+
+fn kitty_cursor(letter: u8, mod_part: Option<&str>, app_cursor: bool, report_all: bool) -> Vec<u8> {
+    match mod_part {
+        Some(mp) => format!("\x1b[1;{mp}{}", letter as char).into_bytes(),
+        None if report_all => vec![0x1b, b'[', letter],
+        None => csi_or_ss3_cursor(letter, 1, app_cursor),
+    }
+}
+
+fn kitty_csi_tilde(code: u8, mod_part: Option<&str>) -> Vec<u8> {
+    match mod_part {
+        Some(mp) => format!("\x1b[{code};{mp}~").into_bytes(),
+        None => format!("\x1b[{code}~").into_bytes(),
+    }
+}
+
+fn translate_kitty_fn_key(
+    n: u8,
+    mod_part: Option<&str>,
+    disambiguate: bool,
+    report_all: bool,
+) -> KeyAction {
+    if n == 3 {
+        if mod_part.is_some() || disambiguate || report_all {
+            return KeyAction::SendBytes(kitty_csi_tilde(13, mod_part));
+        }
+        return KeyAction::SendBytes(b"\x1bOR".to_vec());
+    }
+    let letter = match n {
+        1 => Some(b'P'),
+        2 => Some(b'Q'),
+        4 => Some(b'S'),
+        _ => None,
+    };
+    if let Some(l) = letter {
+        let bytes = match mod_part {
+            Some(mp) => format!("\x1b[1;{mp}{}", l as char).into_bytes(),
+            None if report_all => vec![0x1b, b'[', l],
+            None => vec![0x1b, b'O', l],
+        };
+        return KeyAction::SendBytes(bytes);
+    }
+
+    let csi_code = match n {
+        5 => Some(15),
+        6 => Some(17),
+        7 => Some(18),
+        8 => Some(19),
+        9 => Some(20),
+        10 => Some(21),
+        11 => Some(23),
+        12 => Some(24),
+        _ => None,
+    };
+    match csi_code {
+        Some(code) => KeyAction::SendBytes(kitty_csi_tilde(code, mod_part)),
+        None => KeyAction::None,
     }
 }
 
@@ -1455,6 +1741,166 @@ mod tests {
         assert_eq!(
             translate_key(Key::Char('f'), CMD, normal, false, swapped_opts),
             KeyAction::OpenSearch
+        );
+    }
+
+    #[test]
+    fn kitty_keyboard_protocol_disambiguates_modifiers_events_and_preserves_app_shortcuts() {
+        let disambig = TermKeyMode {
+            kitty_flags: KITTY_DISAMBIGUATE,
+            ..TermKeyMode::default()
+        };
+        let mac_opts = KeymapOptions::default();
+        let linux_opts = KeymapOptions {
+            keymap_profile: KeymapProfile::Linux,
+            ..KeymapOptions::default()
+        };
+
+        // Shift+Enter, Ctrl+Enter, Alt+Enter vs bare Enter.
+        assert_eq!(
+            translate_key(Key::Enter, SHIFT, disambig, false, mac_opts),
+            bytes(b"\x1b[13;2u")
+        );
+        assert_eq!(
+            translate_key(Key::Enter, CTRL, disambig, false, mac_opts),
+            bytes(b"\x1b[13;5u")
+        );
+        assert_eq!(
+            translate_key(Key::Enter, ALT, disambig, false, mac_opts),
+            bytes(b"\x1b[13;3u")
+        );
+        assert_eq!(
+            translate_key(Key::Enter, NO_MODS, disambig, false, mac_opts),
+            bytes(b"\r")
+        );
+
+        // Ctrl+i, Ctrl+m, Ctrl+[, Escape, Shift+Tab, bare Tab.
+        assert_eq!(
+            translate_key(Key::Char('i'), CTRL, disambig, false, mac_opts),
+            bytes(b"\x1b[105;5u")
+        );
+        assert_eq!(
+            translate_key(Key::Char('m'), CTRL, disambig, false, mac_opts),
+            bytes(b"\x1b[109;5u")
+        );
+        assert_eq!(
+            translate_key(Key::Char('['), CTRL, disambig, false, mac_opts),
+            bytes(b"\x1b[91;5u")
+        );
+        assert_eq!(
+            translate_key(Key::Escape, NO_MODS, disambig, false, mac_opts),
+            bytes(b"\x1b[27u")
+        );
+        assert_eq!(
+            translate_key(Key::Tab, SHIFT, disambig, false, mac_opts),
+            bytes(b"\x1b[9;2u")
+        );
+        assert_eq!(
+            translate_key(Key::Tab, NO_MODS, disambig, false, mac_opts),
+            bytes(b"\t")
+        );
+
+        // Ctrl+Shift+A normalizes base 'a' with Shift bit, plus alternate key when enabled.
+        assert_eq!(
+            translate_key(Key::Char('A'), CTRL_SHIFT, disambig, false, mac_opts),
+            bytes(b"\x1b[97;6u")
+        );
+        let alt_mode = TermKeyMode {
+            kitty_flags: KITTY_DISAMBIGUATE | KITTY_REPORT_ALTERNATE,
+            ..TermKeyMode::default()
+        };
+        assert_eq!(
+            translate_key(Key::Char('A'), CTRL_SHIFT, alt_mode, false, mac_opts),
+            bytes(b"\x1b[97:65;6u")
+        );
+
+        // Repeat and release events; release never triggers app shortcuts like Cmd+W.
+        let ev_mode = TermKeyMode {
+            kitty_flags: KITTY_DISAMBIGUATE | KITTY_REPORT_EVENTS,
+            ..TermKeyMode::default()
+        };
+        assert_eq!(
+            translate_key_event(
+                Key::Enter,
+                SHIFT,
+                ev_mode,
+                false,
+                mac_opts,
+                KeyEventType::Repeat,
+                None
+            ),
+            bytes(b"\x1b[13;2:2u")
+        );
+        assert_eq!(
+            translate_key_event(
+                Key::Enter,
+                SHIFT,
+                ev_mode,
+                false,
+                mac_opts,
+                KeyEventType::Release,
+                None
+            ),
+            bytes(b"\x1b[13;2:3u")
+        );
+        assert_ne!(
+            translate_key_event(
+                Key::Char('w'),
+                CMD,
+                ev_mode,
+                false,
+                mac_opts,
+                KeyEventType::Release,
+                None
+            ),
+            KeyAction::CloseTab
+        );
+
+        // Full all-keys + associated text mode.
+        let full_mode = TermKeyMode {
+            kitty_flags: KITTY_DISAMBIGUATE
+                | KITTY_REPORT_EVENTS
+                | KITTY_REPORT_ALL_KEYS
+                | KITTY_REPORT_TEXT,
+            ..TermKeyMode::default()
+        };
+        assert_eq!(
+            translate_key_event(
+                Key::Char('a'),
+                NO_MODS,
+                full_mode,
+                false,
+                mac_opts,
+                KeyEventType::Press,
+                Some("a")
+            ),
+            bytes(b"\x1b[97;1;97u")
+        );
+        assert_eq!(
+            translate_key_event(
+                Key::Enter,
+                NO_MODS,
+                full_mode,
+                false,
+                mac_opts,
+                KeyEventType::Press,
+                None
+            ),
+            bytes(b"\x1b[13u")
+        );
+
+        // App shortcuts still work identically in Kitty mode.
+        assert_eq!(
+            translate_key(Key::Char('t'), CMD, full_mode, false, mac_opts),
+            KeyAction::NewTab
+        );
+        assert_eq!(
+            translate_key(Key::Char('c'), CMD, full_mode, true, mac_opts),
+            KeyAction::Copy
+        );
+        assert_eq!(
+            translate_key(Key::Char('C'), CTRL_SHIFT, full_mode, false, linux_opts),
+            KeyAction::Copy
         );
     }
 }

@@ -4,12 +4,16 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
+use unicode_width::UnicodeWidthChar;
+
 /// Width and height (in pixels) of the square glyph atlas texture.
 pub const ATLAS_SIZE: u32 = 2048;
 
 const PAD: u32 = 2;
 const MAX_GLYPH_DIM: u32 = 256;
 const MIN_FONT_PX: f32 = 8.0;
+/// Base font whose fallback cascade draws text-presentation symbols monochrome.
+const MONOCHROME_FALLBACK: &str = "Menlo";
 
 const K_CT_FONT_TRAIT_ITALIC: u32 = 1 << 0;
 const K_CT_FONT_TRAIT_BOLD: u32 = 1 << 1;
@@ -45,6 +49,8 @@ unsafe extern "C" {
     fn CGContextSetAllowsAntialiasing(c: *mut c_void, allows_antialiasing: bool);
     fn CGContextSetShouldAntialias(c: *mut c_void, should_antialias: bool);
     fn CGContextSetAllowsFontSmoothing(c: *mut c_void, allows_font_smoothing: bool);
+    fn CGContextSetShouldSmoothFonts(c: *mut c_void, should_smooth_fonts: bool);
+    fn CGContextFillRect(c: *mut c_void, rect: CGRect);
     fn CGContextSetRGBFillColor(c: *mut c_void, red: f64, green: f64, blue: f64, alpha: f64);
 }
 
@@ -306,41 +312,22 @@ impl GlyphAtlas {
 
         let mut utf16 = [0u16; 2];
         let encoded = key.ch.encode_utf16(&mut utf16);
-        let len = encoded.len() as isize;
-        let cf_str = cf_string_from_utf16(encoded)?;
-
-        // SAFETY: `base` and `cf_str` are valid retained CF objects and `range` spans `cf_str`.
-        let resolved = CtFontHandle::from_owned(unsafe {
-            CTFontCreateForString(
-                base.as_ptr(),
-                cf_str.as_ptr(),
-                CFRange {
-                    location: 0,
-                    length: len,
-                },
-            )
-        })?;
-
-        let mut glyphs = [0u16; 2];
-        // SAFETY: `resolved` is valid, `encoded` has `len` elements, and `glyphs` has capacity 2 >= `len`.
-        let found = unsafe {
-            CTFontGetGlyphsForCharacters(
-                resolved.as_ptr(),
-                encoded.as_ptr(),
-                glyphs.as_mut_ptr(),
-                len,
-            )
-        };
-        let [glyph, _] = glyphs;
-        if !found || glyph == 0 {
+        let Some((mut resolved, mut glyph)) = resolve_glyph(base, encoded) else {
             self.cache.insert(key, None);
             return None;
+        };
+        let mut is_color = is_color_font(&resolved);
+        // The system monospaced font (`SF Mono`) cascades narrow text-presentation symbols such as
+        // `⏺` to Apple Color Emoji; Menlo's cascade draws them monochrome in the cell's color.
+        if is_color && key.ch.width() == Some(1) {
+            let px_size = f64::from((self.font_size_pt * self.scale_factor).max(MIN_FONT_PX));
+            if let Some((mono, mono_glyph)) = create_ct_font(MONOCHROME_FALLBACK, px_size)
+                .and_then(|menlo| resolve_glyph(&menlo, encoded))
+                .filter(|(font, _)| !is_color_font(font))
+            {
+                (resolved, glyph, is_color) = (mono, mono_glyph, false);
+            }
         }
-
-        // SAFETY: `resolved` is a valid `CTFontRef`.
-        let is_color = (unsafe { CTFontGetSymbolicTraits(resolved.as_ptr()) }
-            & K_CT_FONT_TRAIT_COLOR_GLYPHS)
-            != 0;
 
         let mut bbox = CGRect::default();
         // SAFETY: `resolved` is valid and `&glyph` / `&mut bbox` point to single valid elements.
@@ -372,7 +359,7 @@ impl GlyphAtlas {
             return None;
         }
 
-        let rgba = rasterize_glyph(&resolved, glyph, x0, y0, w, h)?;
+        let rgba = rasterize_glyph(&resolved, glyph, x0, y0, w, h, is_color)?;
         let (x, y) = self.alloc_shelf(w, h)?;
 
         let atlas_f = ATLAS_SIZE as f32;
@@ -473,6 +460,39 @@ pub fn resolve_coretext_font_name(name: &str) -> &str {
     }
 }
 
+/// Resolves the font in `base`'s fallback cascade that covers `utf16`, with its glyph id.
+fn resolve_glyph(base: &CtFontHandle, utf16: &[u16]) -> Option<(CtFontHandle, u16)> {
+    let mut glyphs = [0u16; 2];
+    if utf16.len() > glyphs.len() {
+        return None;
+    }
+    let len = utf16.len() as isize;
+    let cf_str = cf_string_from_utf16(utf16)?;
+    // SAFETY: `base` and `cf_str` are valid retained CF objects and `range` spans `cf_str`.
+    let resolved = CtFontHandle::from_owned(unsafe {
+        CTFontCreateForString(
+            base.as_ptr(),
+            cf_str.as_ptr(),
+            CFRange {
+                location: 0,
+                length: len,
+            },
+        )
+    })?;
+
+    // SAFETY: `resolved` is valid, `utf16` has `len` elements, and `glyphs` has capacity 2 >= `len`.
+    let found = unsafe {
+        CTFontGetGlyphsForCharacters(resolved.as_ptr(), utf16.as_ptr(), glyphs.as_mut_ptr(), len)
+    };
+    let [glyph, _] = glyphs;
+    (found && glyph != 0).then_some((resolved, glyph))
+}
+
+fn is_color_font(font: &CtFontHandle) -> bool {
+    // SAFETY: `font` is a valid `CTFontRef`.
+    (unsafe { CTFontGetSymbolicTraits(font.as_ptr()) } & K_CT_FONT_TRAIT_COLOR_GLYPHS) != 0
+}
+
 fn create_ct_font(name: &str, px_size: f64) -> Option<CtFontHandle> {
     let resolved = resolve_coretext_font_name(name);
     let utf16: Vec<u16> = resolved.encode_utf16().collect();
@@ -566,6 +586,7 @@ fn rasterize_glyph(
     origin_y: f64,
     w: u32,
     h: u32,
+    is_color: bool,
 ) -> Option<Vec<u8>> {
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     // SAFETY: `CGColorSpaceCreateDeviceRGB` takes no arguments and returns a +1 retained object.
@@ -593,9 +614,35 @@ fn rasterize_glyph(
         unsafe {
             CGContextSetAllowsAntialiasing(ctx.as_mut_ptr(), true);
             CGContextSetShouldAntialias(ctx.as_mut_ptr(), true);
-            CGContextSetAllowsFontSmoothing(ctx.as_mut_ptr(), false);
+            // Font smoothing (System Settings "Use font smoothing") thickens stems the way
+            // Terminal.app draws them, but CoreGraphics only applies it over an opaque background.
+            let smooth = !is_color;
+            CGContextSetAllowsFontSmoothing(ctx.as_mut_ptr(), smooth);
+            CGContextSetShouldSmoothFonts(ctx.as_mut_ptr(), smooth);
+            if smooth {
+                CGContextSetRGBFillColor(ctx.as_mut_ptr(), 0.0, 0.0, 0.0, 1.0);
+                let size = CGSize {
+                    width: f64::from(w),
+                    height: f64::from(h),
+                };
+                CGContextFillRect(
+                    ctx.as_mut_ptr(),
+                    CGRect {
+                        origin: CGPoint::default(),
+                        size,
+                    },
+                );
+            }
             CGContextSetRGBFillColor(ctx.as_mut_ptr(), 1.0, 1.0, 1.0, 1.0);
             CTFontDrawGlyphs(font.as_ptr(), &glyph, &pos, 1, ctx.as_mut_ptr());
+        }
+    }
+
+    if !is_color {
+        // White on black: brightness is the coverage, stored as premultiplied white.
+        for [r, g, b, a] in rgba.as_chunks_mut::<4>().0 {
+            let coverage = (*r).max(*g).max(*b);
+            (*r, *g, *b, *a) = (coverage, coverage, coverage, coverage);
         }
     }
 
@@ -655,9 +702,13 @@ mod tests {
 
         let uploads = atlas.take_uploads();
         assert_eq!(uploads.len(), 6);
-        for upload in uploads {
+        for upload in &uploads {
             assert!(upload.rgba.iter().any(|&b| b != 0));
         }
+        // Monochrome glyphs are drawn on black for font smoothing; none of it may leak as opaque.
+        let m_px = uploads.first().expect("M upload").rgba.as_chunks::<4>().0;
+        assert!(m_px.iter().all(|[r, g, b, a]| r == a && g == a && b == a));
+        assert!(m_px.iter().any(|[.., a]| *a == 0));
 
         // Repeated lookup should hit cache and produce no new uploads.
         assert!(
@@ -670,6 +721,29 @@ mod tests {
                 .is_some()
         );
         assert!(atlas.take_uploads().is_empty());
+    }
+
+    #[test]
+    fn text_presentation_symbols_stay_monochrome_with_sf_mono() {
+        let mut atlas = GlyphAtlas::new("SF Mono", 14.0, 2.0);
+        let glyph = |atlas: &mut GlyphAtlas, ch| {
+            atlas.get_or_insert(GlyphKey {
+                ch,
+                bold: false,
+                italic: false,
+            })
+        };
+        // `⏺` starts a common zsh prompt; it must take the prompt's color, not the emoji's.
+        assert!(
+            !glyph(&mut atlas, '⏺')
+                .expect("dot should rasterize")
+                .is_color
+        );
+        assert!(
+            glyph(&mut atlas, '🚀')
+                .expect("emoji should rasterize")
+                .is_color
+        );
     }
 
     #[test]

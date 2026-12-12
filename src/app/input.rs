@@ -4,7 +4,10 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 
 use crate::config::KeymapProfile;
-use crate::keymap::{self, Key, KeyAction, KeymapOptions, Modifiers, TermKeyMode};
+use crate::keymap::{
+    self, KITTY_DISAMBIGUATE, KITTY_REPORT_ALL_KEYS, KITTY_REPORT_ALTERNATE, KITTY_REPORT_EVENTS,
+    KITTY_REPORT_TEXT, Key, KeyAction, KeyEventType, KeymapOptions, Modifiers, TermKeyMode,
+};
 use crate::terminal::PaneSide;
 
 use super::QuakeApp;
@@ -17,41 +20,64 @@ impl QuakeApp {
         event_loop: &ActiveEventLoop,
         event: &winit::event::KeyEvent,
     ) {
-        if event.state != ElementState::Pressed {
-            return;
-        }
+        let event_type = match event.state {
+            ElementState::Pressed if event.repeat => KeyEventType::Repeat,
+            ElementState::Pressed => KeyEventType::Press,
+            ElementState::Released => KeyEventType::Release,
+        };
 
         if self.pending_close.is_some() {
-            self.handle_close_prompt_key_event(event);
+            if event.state == ElementState::Pressed {
+                self.handle_close_prompt_key_event(event);
+            }
             return;
         }
 
         if self.search.active {
-            self.handle_search_key_event(event);
+            if event.state == ElementState::Pressed {
+                self.handle_search_key_event(event);
+            }
+            return;
+        }
+
+        let (term_mode, has_selection) = self.tabs.active_tab().map_or_else(
+            || (TermKeyMode::default(), false),
+            |tab| {
+                let m = tab.mode();
+                (
+                    TermKeyMode {
+                        app_cursor: m.contains(TermMode::APP_CURSOR),
+                        bracketed_paste: m.contains(TermMode::BRACKETED_PASTE),
+                        alt_screen: m.contains(TermMode::ALT_SCREEN),
+                        kitty_flags: term_kitty_flags(m),
+                    },
+                    tab.has_selection(),
+                )
+            },
+        );
+
+        if event_type == KeyEventType::Release && (term_mode.kitty_flags & KITTY_REPORT_EVENTS) == 0
+        {
             return;
         }
 
         let mods = to_keymap_mods(self.modifiers);
         let is_named = matches!(event.logical_key, WinitKey::Named(_));
+        let kitty_alt = (term_mode.kitty_flags & KITTY_DISAMBIGUATE) != 0
+            && mods.alt
+            && !is_printable_option_symbol(mods, event, term_mode.kitty_flags);
+        let kitty_all = (term_mode.kitty_flags & KITTY_REPORT_ALL_KEYS) != 0;
 
-        if mods.ctrl || mods.cmd || is_named {
+        if mods.ctrl
+            || mods.cmd
+            || is_named
+            || kitty_alt
+            || kitty_all
+            || event_type == KeyEventType::Release
+        {
             let Some(mapped_key) = map_winit_key(&event.logical_key) else {
                 return;
             };
-            let (term_mode, has_selection) = self.tabs.active_tab().map_or_else(
-                || (TermKeyMode::default(), false),
-                |tab| {
-                    let m = tab.mode();
-                    (
-                        TermKeyMode {
-                            app_cursor: m.contains(TermMode::APP_CURSOR),
-                            bracketed_paste: m.contains(TermMode::BRACKETED_PASTE),
-                            alt_screen: m.contains(TermMode::ALT_SCREEN),
-                        },
-                        tab.has_selection(),
-                    )
-                },
-            );
             let opts = KeymapOptions {
                 cmd_c_sends_sigint_without_selection: self
                     .config
@@ -59,7 +85,15 @@ impl QuakeApp {
                 keymap_profile: self.config.keymap_profile,
             };
 
-            match keymap::translate_key(mapped_key, mods, term_mode, has_selection, opts) {
+            match keymap::translate_key_event(
+                mapped_key,
+                mods,
+                term_mode,
+                has_selection,
+                opts,
+                event_type,
+                event.text.as_deref(),
+            ) {
                 KeyAction::SendBytes(bytes) => {
                     if let Some(tab) = self.tabs.active_tab_mut() {
                         tab.scroll_to_bottom();
@@ -139,7 +173,8 @@ impl QuakeApp {
             return;
         }
 
-        if let Some(text) = &event.text
+        if event.state == ElementState::Pressed
+            && let Some(text) = &event.text
             && !text.is_empty()
             && let Some(tab) = self.tabs.active_tab_mut()
         {
@@ -338,6 +373,47 @@ pub(super) fn to_keymap_mods(m: ModifiersState) -> Modifiers {
         shift: m.shift_key(),
         cmd: m.super_key(),
     }
+}
+
+fn term_kitty_flags(m: TermMode) -> u8 {
+    let mut flags = 0u8;
+    if m.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+        flags |= KITTY_DISAMBIGUATE;
+    }
+    if m.contains(TermMode::REPORT_EVENT_TYPES) {
+        flags |= KITTY_REPORT_EVENTS;
+    }
+    if m.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+        flags |= KITTY_REPORT_ALTERNATE;
+    }
+    if m.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+        flags |= KITTY_REPORT_ALL_KEYS;
+    }
+    if m.contains(TermMode::REPORT_ASSOCIATED_TEXT) {
+        flags |= KITTY_REPORT_TEXT;
+    }
+    flags
+}
+
+/// Preserves macOS Option-layer dead/symbol typing (e.g. Czech `@ # [ ] { } | \`) in Kitty mode.
+fn is_printable_option_symbol(
+    mods: Modifiers,
+    event: &winit::event::KeyEvent,
+    kitty_flags: u8,
+) -> bool {
+    if !mods.alt || mods.ctrl || mods.cmd || (kitty_flags & KITTY_REPORT_ALL_KEYS) != 0 {
+        return false;
+    }
+    let Some(text) = event.text.as_deref() else {
+        return false;
+    };
+    let mut chars = text.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    !ch.is_control()
+        && !ch.is_ascii_alphanumeric()
+        && matches!(&event.logical_key, WinitKey::Character(s) if s.as_str() == text)
 }
 
 fn map_winit_key(key: &WinitKey) -> Option<Key> {

@@ -31,6 +31,14 @@ pub struct ColorPalette {
     pub ansi_16: [[u8; 3]; 16],
 }
 
+impl ColorPalette {
+    /// Returns whether the background color is perceptually dark (ITU-R BT.601 luma < 128).
+    pub const fn is_dark(&self) -> bool {
+        let [r, g, b] = self.bg;
+        (299u32 * (r as u32) + 587u32 * (g as u32) + 114u32 * (b as u32)) < 128_000
+    }
+}
+
 const MACOS_TERMINAL_PALETTE: ColorPalette = ColorPalette {
     fg: [244, 244, 244],
     bg: [0, 0, 0],
@@ -154,6 +162,19 @@ impl ColorScheme {
             _ => Self::MacosTerminal,
         }
     }
+
+    pub const fn is_dark(self) -> bool {
+        self.palette().is_dark()
+    }
+
+    /// DSR response payload for `CSI ? 996 n` and `CSI ? 2031 h` dark/light mode reporting.
+    pub const fn color_scheme_report_bytes(self) -> &'static [u8] {
+        if self.is_dark() {
+            b"\x1b[?997;1n"
+        } else {
+            b"\x1b[?997;2n"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -221,8 +242,8 @@ impl Default for Config {
         Self {
             height_ratio: 1.0,
             opacity: 0.85,
-            font_family: "Monaco".to_owned(),
-            font_size: 15.0,
+            font_family: "SF Mono".to_owned(),
+            font_size: 14.0,
             color_scheme: ColorScheme::default(),
             keymap_profile: KeymapProfile::default(),
             ctrl_cmd_swap_prompt_dismissed: false,
@@ -399,8 +420,9 @@ mod tests {
     fn defaults_match_spec() {
         let cfg = Config::default();
         assert_eq!(cfg.height_ratio, 1.0);
+        assert_eq!(cfg.font_family, "SF Mono");
         assert_eq!(cfg.opacity, 0.85);
-        assert_eq!(cfg.font_size, 15.0);
+        assert_eq!(cfg.font_size, 14.0);
         assert_eq!(cfg.keymap_profile, KeymapProfile::Macos);
         assert!(!cfg.ctrl_cmd_swap_prompt_dismissed);
         assert_eq!(cfg.hot_scrollback_lines, 2000);
@@ -430,7 +452,7 @@ hide_on_focus_loss = false
         assert_eq!(cfg.shell.as_deref(), Some("/bin/bash"));
         assert!(!cfg.hide_on_focus_loss);
         assert_eq!(cfg.opacity, 0.85);
-        assert_eq!(cfg.font_size, 15.0);
+        assert_eq!(cfg.font_size, 14.0);
         assert_eq!(cfg.keymap_profile, KeymapProfile::Macos);
         assert!(!cfg.ctrl_cmd_swap_prompt_dismissed);
         assert_eq!(cfg.hot_scrollback_lines, 2000);
@@ -553,5 +575,16 @@ hide_on_focus_loss = false
         assert_eq!(cfg.keymap_profile, KeymapProfile::LinuxSwapped);
         assert!(cfg.cmd_c_sends_sigint_without_selection);
         assert!(cfg.middle_click_paste);
+    }
+
+    #[test]
+    fn color_scheme_dark_detection_and_dsr_report() {
+        for scheme in ColorScheme::ALL {
+            assert!(scheme.is_dark());
+            assert_eq!(scheme.color_scheme_report_bytes(), b"\x1b[?997;1n");
+        }
+        let mut light = *ColorScheme::MacosTerminal.palette();
+        light.bg = [250, 250, 250];
+        assert!(!light.is_dark());
     }
 }

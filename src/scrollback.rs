@@ -96,12 +96,53 @@ impl StoredColor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnderlineStyle {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+impl UnderlineStyle {
+    pub const fn is_some(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Single => 1,
+            Self::Double => 2,
+            Self::Curly => 3,
+            Self::Dotted => 4,
+            Self::Dashed => 5,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::None),
+            1 => Some(Self::Single),
+            2 => Some(Self::Double),
+            3 => Some(Self::Curly),
+            4 => Some(Self::Dotted),
+            5 => Some(Self::Dashed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CellStyle {
     pub fg: StoredColor,
     pub bg: StoredColor,
+    pub underline_color: StoredColor,
     pub bold: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub underline: UnderlineStyle,
     pub dim: bool,
     pub strikeout: bool,
 }
@@ -615,16 +656,26 @@ fn encode_chunk(lines: &[StoredLine]) -> io::Result<Vec<u8>> {
         for run in &line.runs {
             out.extend_from_slice(&run.byte_len.to_le_bytes());
             let s = run.style;
+            let ul_code = s.underline.code();
+            let has_ul_color = s.underline_color != StoredColor::Default;
+            // Pack `ul_code` (0..=5) across bit 2 (LSB) and bits 5..=6 so `0`/`1` remain
+            // binary-compatible with legacy `BLIQSB01` bool underline flags.
             let flags = u8::from(s.bold)
                 | (u8::from(s.italic) << 1)
-                | (u8::from(s.underline) << 2)
+                | ((ul_code & 1) << 2)
                 | (u8::from(s.dim) << 3)
-                | (u8::from(s.strikeout) << 4);
+                | (u8::from(s.strikeout) << 4)
+                | (((ul_code >> 1) & 0x03) << 5)
+                | (u8::from(has_ul_color) << 7);
             let color_tags = s.fg.tag() | (s.bg.tag() << 4);
             out.push(flags);
             out.push(color_tags);
             write_stored_color(&mut out, s.fg);
             write_stored_color(&mut out, s.bg);
+            if has_ul_color {
+                out.push(s.underline_color.tag());
+                write_stored_color(&mut out, s.underline_color);
+            }
         }
     }
 
@@ -676,14 +727,23 @@ fn decode_chunk(mut data: &[u8]) -> Option<Vec<StoredLine>> {
             let color_tags = read_u8(&mut data)?;
             let fg = read_stored_color(&mut data, color_tags & 0x0f)?;
             let bg = read_stored_color(&mut data, (color_tags >> 4) & 0x0f)?;
+            let ul_code = ((flags >> 2) & 1) | (((flags >> 5) & 0x03) << 1);
+            let underline = UnderlineStyle::from_code(ul_code)?;
+            let underline_color = if flags & (1 << 7) != 0 {
+                let ul_tag = read_u8(&mut data)?;
+                read_stored_color(&mut data, ul_tag)?
+            } else {
+                StoredColor::Default
+            };
             runs.push(StyleRun {
                 byte_len,
                 style: CellStyle {
                     fg,
                     bg,
+                    underline_color,
                     bold: flags & 1 != 0,
                     italic: flags & (1 << 1) != 0,
-                    underline: flags & (1 << 2) != 0,
+                    underline,
                     dim: flags & (1 << 3) != 0,
                     strikeout: flags & (1 << 4) != 0,
                 },
@@ -718,10 +778,14 @@ fn extract_chunk_texts(mut data: &[u8]) -> Option<Vec<&str>> {
         let runs_len = read_u32(&mut data)? as usize;
         for _ in 0..runs_len {
             let _byte_len = read_u32(&mut data)?;
-            let _flags = read_u8(&mut data)?;
+            let flags = read_u8(&mut data)?;
             let color_tags = read_u8(&mut data)?;
             read_stored_color(&mut data, color_tags & 0x0f)?;
             read_stored_color(&mut data, (color_tags >> 4) & 0x0f)?;
+            if flags & (1 << 7) != 0 {
+                let ul_tag = read_u8(&mut data)?;
+                read_stored_color(&mut data, ul_tag)?;
+            }
         }
     }
 
@@ -797,9 +861,14 @@ mod tests {
                 style: CellStyle {
                     fg,
                     bg,
+                    underline_color: StoredColor::Default,
                     bold: i.is_multiple_of(2),
                     italic: i % 3 == 1,
-                    underline: i % 5 == 2,
+                    underline: if i % 5 == 2 {
+                        UnderlineStyle::Single
+                    } else {
+                        UnderlineStyle::None
+                    },
                     dim: i % 7 == 3,
                     strikeout: i % 11 == 4,
                 },
@@ -1152,5 +1221,72 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn underline_styles_and_color_roundtrip_and_legacy_compat() {
+        let styles = [
+            UnderlineStyle::None,
+            UnderlineStyle::Single,
+            UnderlineStyle::Double,
+            UnderlineStyle::Curly,
+            UnderlineStyle::Dotted,
+            UnderlineStyle::Dashed,
+        ];
+        let lines: Vec<StoredLine> = styles
+            .iter()
+            .enumerate()
+            .map(|(i, &underline)| StoredLine {
+                text: format!("ul-{i}"),
+                runs: vec![StyleRun {
+                    byte_len: format!("ul-{i}").len() as u32,
+                    style: CellStyle {
+                        fg: StoredColor::Default,
+                        bg: StoredColor::Default,
+                        underline_color: if i % 2 == 0 {
+                            StoredColor::Default
+                        } else {
+                            StoredColor::Rgb(RgbColor {
+                                r: 220,
+                                g: 40 + (i as u8) * 10,
+                                b: 60,
+                            })
+                        },
+                        bold: false,
+                        italic: false,
+                        underline,
+                        dim: false,
+                        strikeout: false,
+                    },
+                }],
+                wrapped: false,
+            })
+            .collect();
+
+        let encoded = encode_chunk(&lines).unwrap();
+        let decoded = decode_chunk(&encoded).unwrap();
+        assert_eq!(decoded, lines);
+        let texts = extract_chunk_texts(&encoded).unwrap();
+        assert_eq!(texts, vec!["ul-0", "ul-1", "ul-2", "ul-3", "ul-4", "ul-5"]);
+
+        // Verify legacy BLIQSB01 flags = 1 << 2 (single underline, no underline_color) decodes cleanly.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&1u32.to_le_bytes()); // line_count
+        legacy.push(0); // wrapped
+        legacy.extend_from_slice(&3u32.to_le_bytes()); // text_len
+        legacy.extend_from_slice(b"old");
+        legacy.extend_from_slice(&1u32.to_le_bytes()); // runs_len
+        legacy.extend_from_slice(&3u32.to_le_bytes()); // byte_len
+        legacy.push(1 << 2); // legacy underline=true
+        legacy.push(0); // default fg/bg
+        let legacy_decoded = decode_chunk(&legacy).unwrap();
+        assert_eq!(
+            legacy_decoded[0].runs[0].style.underline,
+            UnderlineStyle::Single
+        );
+        assert_eq!(
+            legacy_decoded[0].runs[0].style.underline_color,
+            StoredColor::Default
+        );
     }
 }

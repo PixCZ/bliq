@@ -7,7 +7,7 @@ use bliq::config::Config;
 use bliq::ipc::{self, IpcCommand};
 use winit::event_loop::{EventLoop, EventLoopProxy};
 #[cfg(target_os = "macos")]
-use winit::platform::macos::EventLoopBuilderExtMacOS;
+use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -61,6 +61,10 @@ fn main() -> ExitCode {
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "macos")]
     builder.with_default_menu(false);
+    // Start as an agent like the bundle's `LSUIElement`: a bare binary would otherwise launch as a
+    // Regular app, and macOS then keeps its window off other apps' fullscreen Spaces.
+    #[cfg(target_os = "macos")]
+    builder.with_activation_policy(ActivationPolicy::Accessory);
     let event_loop = match builder.build() {
         Ok(el) => el,
         Err(err) => {

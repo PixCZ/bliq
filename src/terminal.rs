@@ -4,7 +4,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,7 +25,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::config::{ColorPalette, ColorScheme, Config};
 use crate::scrollback::{
     CHUNK_SIZE, CellStyle, ColdScrollback, RgbColor, ScrollbackSnapshot, StoredColor, StoredLine,
-    StyleRun,
+    StyleRun, UnderlineStyle,
 };
 use crate::session::{self, PaneScrollback, SavedSession, SavedTab};
 
@@ -123,12 +123,180 @@ pub struct SpawnGrid {
     pub cell_h: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabProgress {
+    #[default]
+    None,
+    Normal(u8),
+    Error(u8),
+    Indeterminate,
+    Paused(u8),
+}
+
+impl TabProgress {
+    const fn clamp_pct(pct: u8) -> u16 {
+        if pct > 100 { 100 } else { pct as u16 }
+    }
+
+    const fn encode(self) -> u16 {
+        match self {
+            Self::None => 0,
+            Self::Normal(pct) => (1 << 8) | Self::clamp_pct(pct),
+            Self::Error(pct) => (2 << 8) | Self::clamp_pct(pct),
+            Self::Indeterminate => 3 << 8,
+            Self::Paused(pct) => (4 << 8) | Self::clamp_pct(pct),
+        }
+    }
+
+    const fn decode(raw: u16) -> Self {
+        let pct = (raw & 0xff) as u8;
+        let pct = if pct > 100 { 100 } else { pct };
+        match raw >> 8 {
+            1 => Self::Normal(pct),
+            2 => Self::Error(pct),
+            3 => Self::Indeterminate,
+            4 => Self::Paused(pct),
+            _ => Self::None,
+        }
+    }
+}
+
+/// Mouse pointer shape requested by a TUI application via Kitty `OSC 22`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerShape {
+    Default = 1,
+    ContextMenu = 2,
+    Help = 3,
+    Pointer = 4,
+    Progress = 5,
+    Wait = 6,
+    Cell = 7,
+    Crosshair = 8,
+    Text = 9,
+    VerticalText = 10,
+    Alias = 11,
+    Copy = 12,
+    Move = 13,
+    NoDrop = 14,
+    NotAllowed = 15,
+    Grab = 16,
+    Grabbing = 17,
+    EResize = 18,
+    NResize = 19,
+    NeResize = 20,
+    NwResize = 21,
+    SResize = 22,
+    SeResize = 23,
+    SwResize = 24,
+    WResize = 25,
+    EwResize = 26,
+    NsResize = 27,
+    NeswResize = 28,
+    NwseResize = 29,
+    ColResize = 30,
+    RowResize = 31,
+    AllScroll = 32,
+    ZoomIn = 33,
+    ZoomOut = 34,
+}
+
+impl PointerShape {
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name.trim() {
+            "default" | "left_ptr" | "arrow" => Some(Self::Default),
+            "context-menu" => Some(Self::ContextMenu),
+            "help" | "question_arrow" => Some(Self::Help),
+            "pointer" | "hand" | "hand1" | "hand2" => Some(Self::Pointer),
+            "progress" | "left_ptr_watch" => Some(Self::Progress),
+            "wait" | "watch" => Some(Self::Wait),
+            "cell" | "plus" => Some(Self::Cell),
+            "crosshair" | "cross" | "tcross" => Some(Self::Crosshair),
+            "text" | "xterm" | "ibeam" => Some(Self::Text),
+            "vertical-text" => Some(Self::VerticalText),
+            "alias" | "link" => Some(Self::Alias),
+            "copy" => Some(Self::Copy),
+            "move" | "fleur" => Some(Self::Move),
+            "no-drop" => Some(Self::NoDrop),
+            "not-allowed" | "crossed_circle" => Some(Self::NotAllowed),
+            "grab" => Some(Self::Grab),
+            "grabbing" => Some(Self::Grabbing),
+            "e-resize" | "right_side" => Some(Self::EResize),
+            "n-resize" | "top_side" => Some(Self::NResize),
+            "ne-resize" | "top_right_corner" => Some(Self::NeResize),
+            "nw-resize" | "top_left_corner" => Some(Self::NwResize),
+            "s-resize" | "bottom_side" => Some(Self::SResize),
+            "se-resize" | "bottom_right_corner" => Some(Self::SeResize),
+            "sw-resize" | "bottom_left_corner" => Some(Self::SwResize),
+            "w-resize" | "left_side" => Some(Self::WResize),
+            "ew-resize" | "h_double_arrow" => Some(Self::EwResize),
+            "ns-resize" | "v_double_arrow" => Some(Self::NsResize),
+            "nesw-resize" => Some(Self::NeswResize),
+            "nwse-resize" => Some(Self::NwseResize),
+            "col-resize" | "sb_h_double_arrow" => Some(Self::ColResize),
+            "row-resize" | "sb_v_double_arrow" => Some(Self::RowResize),
+            "all-scroll" => Some(Self::AllScroll),
+            "zoom-in" => Some(Self::ZoomIn),
+            "zoom-out" => Some(Self::ZoomOut),
+            _ => None,
+        }
+    }
+
+    const fn encode(shape: Option<Self>) -> u8 {
+        match shape {
+            None => 0,
+            Some(s) => s as u8,
+        }
+    }
+
+    const fn decode(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Default),
+            2 => Some(Self::ContextMenu),
+            3 => Some(Self::Help),
+            4 => Some(Self::Pointer),
+            5 => Some(Self::Progress),
+            6 => Some(Self::Wait),
+            7 => Some(Self::Cell),
+            8 => Some(Self::Crosshair),
+            9 => Some(Self::Text),
+            10 => Some(Self::VerticalText),
+            11 => Some(Self::Alias),
+            12 => Some(Self::Copy),
+            13 => Some(Self::Move),
+            14 => Some(Self::NoDrop),
+            15 => Some(Self::NotAllowed),
+            16 => Some(Self::Grab),
+            17 => Some(Self::Grabbing),
+            18 => Some(Self::EResize),
+            19 => Some(Self::NResize),
+            20 => Some(Self::NeResize),
+            21 => Some(Self::NwResize),
+            22 => Some(Self::SResize),
+            23 => Some(Self::SeResize),
+            24 => Some(Self::SwResize),
+            25 => Some(Self::WResize),
+            26 => Some(Self::EwResize),
+            27 => Some(Self::NsResize),
+            28 => Some(Self::NeswResize),
+            29 => Some(Self::NwseResize),
+            30 => Some(Self::ColResize),
+            31 => Some(Self::RowResize),
+            32 => Some(Self::AllScroll),
+            33 => Some(Self::ZoomIn),
+            34 => Some(Self::ZoomOut),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TabSummary {
     pub title: String,
     pub right_title: Option<String>,
     pub is_active: bool,
     pub has_bell: bool,
+    pub progress: TabProgress,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,12 +422,30 @@ fn cell_style(cell: &Cell, colors: &Colors) -> CellStyle {
         (raw_fg, raw_bg)
     };
 
+    let underline = if cell.flags.contains(Flags::UNDERCURL) {
+        UnderlineStyle::Curly
+    } else if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
+        UnderlineStyle::Double
+    } else if cell.flags.contains(Flags::DOTTED_UNDERLINE) {
+        UnderlineStyle::Dotted
+    } else if cell.flags.contains(Flags::DASHED_UNDERLINE) {
+        UnderlineStyle::Dashed
+    } else if cell.flags.contains(Flags::UNDERLINE) {
+        UnderlineStyle::Single
+    } else {
+        UnderlineStyle::None
+    };
+    let underline_color = cell
+        .underline_color()
+        .map_or(StoredColor::Default, |c| resolve_stored_color(c, colors));
+
     CellStyle {
         fg,
         bg,
+        underline_color,
         bold: cell.flags.contains(Flags::BOLD),
         italic: cell.flags.contains(Flags::ITALIC),
-        underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+        underline,
         dim: cell.flags.contains(Flags::DIM),
         strikeout: cell.flags.contains(Flags::STRIKEOUT),
     }
@@ -285,8 +471,22 @@ fn append_sgr(out: &mut Vec<u8>, style: CellStyle) {
     if style.italic {
         out.extend_from_slice(b";3");
     }
-    if style.underline {
-        out.extend_from_slice(b";4");
+    match style.underline {
+        UnderlineStyle::None => {}
+        UnderlineStyle::Single => out.extend_from_slice(b";4"),
+        UnderlineStyle::Double => out.extend_from_slice(b";4:2"),
+        UnderlineStyle::Curly => out.extend_from_slice(b";4:3"),
+        UnderlineStyle::Dotted => out.extend_from_slice(b";4:4"),
+        UnderlineStyle::Dashed => out.extend_from_slice(b";4:5"),
+    }
+    match style.underline_color {
+        StoredColor::Default | StoredColor::DefaultFg | StoredColor::DefaultBg => {}
+        StoredColor::Ansi(idx) | StoredColor::DimAnsi(idx) => {
+            let _ = write!(out, ";58;5;{idx}");
+        }
+        StoredColor::Rgb(RgbColor { r, g, b }) => {
+            let _ = write!(out, ";58;2;{r};{g};{b}");
+        }
     }
     if inverse {
         out.extend_from_slice(b";7");
@@ -775,6 +975,9 @@ pub struct TerminalTab {
     exited: Arc<AtomicBool>,
     is_active_visible: Arc<AtomicBool>,
     has_bell: Arc<AtomicBool>,
+    progress: Arc<AtomicU16>,
+    pointer_shape: Arc<AtomicU8>,
+    color_scheme_notify: Arc<AtomicBool>,
     /// This pane's file in `SavedSession::scrollback_dir`.
     scrollback_file: String,
     /// `SharedTerminal::generation` last written to `scrollback_file` (`u64::MAX`: never).
@@ -939,6 +1142,9 @@ impl TerminalTab {
         let exited = Arc::new(AtomicBool::new(false));
         let is_active_visible = Arc::new(AtomicBool::new(true));
         let has_bell = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU16::new(TabProgress::None.encode()));
+        let pointer_shape = Arc::new(AtomicU8::new(PointerShape::encode(None)));
+        let color_scheme_notify = Arc::new(AtomicBool::new(false));
 
         let proxy = TabEventProxy {
             title: Arc::clone(&title),
@@ -950,7 +1156,7 @@ impl TerminalTab {
             is_active_visible: Arc::clone(&is_active_visible),
             has_bell: Arc::clone(&has_bell),
             on_notify: Arc::clone(&on_notify),
-            color_scheme,
+            color_scheme: Arc::clone(&color_scheme),
         };
 
         let hot_limit = cfg.hot_scrollback_lines;
@@ -982,6 +1188,10 @@ impl TerminalTab {
         let thread_visible = Arc::clone(&is_active_visible);
         let thread_title = Arc::clone(&title);
         let thread_bell = Arc::clone(&has_bell);
+        let thread_progress = Arc::clone(&progress);
+        let thread_pointer = Arc::clone(&pointer_shape);
+        let thread_cs_notify = Arc::clone(&color_scheme_notify);
+        let thread_scheme = Arc::clone(&color_scheme);
 
         let io_thread = thread::Builder::new()
             .name(format!("pty-io-{id}"))
@@ -997,6 +1207,10 @@ impl TerminalTab {
                     thread_visible,
                     thread_title,
                     thread_bell,
+                    thread_progress,
+                    thread_pointer,
+                    thread_cs_notify,
+                    thread_scheme,
                     on_notify,
                 );
             })?;
@@ -1014,6 +1228,9 @@ impl TerminalTab {
             exited,
             is_active_visible,
             has_bell,
+            progress,
+            pointer_shape,
+            color_scheme_notify,
             scrollback_file,
             saved_generation: Arc::new(AtomicU64::new(u64::MAX)),
             _io_thread: Some(io_thread),
@@ -1260,6 +1477,20 @@ impl TerminalTab {
         self.has_bell.store(false, Ordering::Release);
     }
 
+    pub fn progress(&self) -> TabProgress {
+        TabProgress::decode(self.progress.load(Ordering::Acquire))
+    }
+
+    pub fn pointer_shape(&self) -> Option<PointerShape> {
+        PointerShape::decode(self.pointer_shape.load(Ordering::Acquire))
+    }
+
+    pub fn notify_color_scheme_if_subscribed(&self, scheme: ColorScheme) {
+        if self.color_scheme_notify.load(Ordering::Acquire) {
+            self.send_bytes(scheme.color_scheme_report_bytes().to_vec());
+        }
+    }
+
     /// Captures a render-ready snapshot of the visible viewport without retaining the terminal lock.
     pub fn snapshot(&mut self) -> TerminalSnapshot {
         let mut state = self.shared.lock();
@@ -1416,6 +1647,20 @@ impl TabSlot {
         self.left.has_bell() || self.right.as_ref().is_some_and(TerminalTab::has_bell)
     }
 
+    fn progress(&self) -> TabProgress {
+        let active = self.active_pane().progress();
+        if active != TabProgress::None {
+            return active;
+        }
+        match self.focused_side() {
+            PaneSide::Left => self
+                .right
+                .as_ref()
+                .map_or(TabProgress::None, TerminalTab::progress),
+            PaneSide::Right => self.left.progress(),
+        }
+    }
+
     fn clear_bell(&mut self) {
         self.left.clear_bell();
         if let Some(right) = &self.right {
@@ -1496,7 +1741,15 @@ impl TabManager {
     }
 
     pub fn set_color_scheme(&self, scheme: ColorScheme) {
-        self.color_scheme.store(scheme.to_u8(), Ordering::Relaxed);
+        let prev = ColorScheme::from_u8(self.color_scheme.swap(scheme.to_u8(), Ordering::Relaxed));
+        if prev.is_dark() != scheme.is_dark() {
+            for slot in &self.tabs {
+                slot.left.notify_color_scheme_if_subscribed(scheme);
+                if let Some(right) = &slot.right {
+                    right.notify_color_scheme_if_subscribed(scheme);
+                }
+            }
+        }
     }
 
     fn next_tab_id(&mut self) -> u64 {
@@ -1796,8 +2049,15 @@ impl TabManager {
                 right_title: slot.right.as_ref().map(TerminalTab::title),
                 is_active: idx == self.active,
                 has_bell: slot.has_bell(),
+                progress: slot.progress(),
             })
             .collect()
+    }
+
+    pub fn has_indeterminate_progress(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|slot| slot.progress() == TabProgress::Indeterminate)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2892,96 +3152,157 @@ fn compute_selection_ranges(
     ranges
 }
 
-const MAX_OSC_NOTIFY_BYTES: usize = 512;
+const MAX_OSC_BYTES: usize = 512;
+const MAX_CSI_BYTES: usize = 32;
+const MAX_POINTER_STACK: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OscScanState {
+enum VtScanState {
     Ground,
     Esc,
     Osc,
     OscEsc,
     OscOverflow,
     OscOverflowEsc,
+    Csi,
+    CsiOverflow,
 }
 
-struct OscNotifyScanner {
-    state: OscScanState,
+#[derive(Debug, PartialEq, Eq)]
+enum VtExtensionEvent<'a> {
+    Notification { title: Option<String>, body: String },
+    Progress(TabProgress),
+    PointerShape(&'a str),
+    ColorSchemeQuery,
+    ColorSchemeNotify(bool),
+    ColorSchemeModeQuery,
+    Reset,
+}
+
+struct VtExtensionScanner {
+    state: VtScanState,
     buf: Vec<u8>,
 }
 
-impl OscNotifyScanner {
+impl VtExtensionScanner {
     fn new() -> Self {
         Self {
-            state: OscScanState::Ground,
+            state: VtScanState::Ground,
             buf: Vec::with_capacity(128),
         }
     }
 
-    fn advance(&mut self, chunk: &[u8], mut on_emit: impl FnMut(Option<String>, String)) {
+    fn advance(&mut self, chunk: &[u8], mut on_emit: impl FnMut(VtExtensionEvent<'_>)) {
         for &b in chunk {
             match self.state {
-                OscScanState::Ground => {
+                VtScanState::Ground => {
                     if b == 0x1b {
-                        self.state = OscScanState::Esc;
+                        self.state = VtScanState::Esc;
                     }
                 }
-                OscScanState::Esc => match b {
+                VtScanState::Esc => match b {
                     b']' => {
                         self.buf.clear();
-                        self.state = OscScanState::Osc;
+                        self.state = VtScanState::Osc;
+                    }
+                    b'[' => {
+                        self.buf.clear();
+                        self.state = VtScanState::Csi;
+                    }
+                    b'c' => {
+                        on_emit(VtExtensionEvent::Reset);
+                        self.state = VtScanState::Ground;
                     }
                     0x1b => {}
-                    _ => self.state = OscScanState::Ground,
+                    _ => self.state = VtScanState::Ground,
                 },
-                OscScanState::Osc => match b {
+                VtScanState::Osc => match b {
                     0x07 => {
-                        if let Some((title, body)) = parse_osc_notification(&self.buf) {
-                            on_emit(title, body);
+                        if let Some(ev) = parse_osc_extension(&self.buf) {
+                            on_emit(ev);
                         }
                         self.buf.clear();
-                        self.state = OscScanState::Ground;
+                        self.state = VtScanState::Ground;
                     }
-                    0x1b => self.state = OscScanState::OscEsc,
+                    0x1b => self.state = VtScanState::OscEsc,
                     _ => {
-                        if self.buf.len() < MAX_OSC_NOTIFY_BYTES {
+                        if self.buf.len() < MAX_OSC_BYTES {
                             self.buf.push(b);
                         } else {
                             self.buf.clear();
-                            self.state = OscScanState::OscOverflow;
+                            self.state = VtScanState::OscOverflow;
                         }
                     }
                 },
-                OscScanState::OscEsc => match b {
+                VtScanState::OscEsc => match b {
                     b'\\' | 0x07 => {
-                        if let Some((title, body)) = parse_osc_notification(&self.buf) {
-                            on_emit(title, body);
+                        if let Some(ev) = parse_osc_extension(&self.buf) {
+                            on_emit(ev);
                         }
                         self.buf.clear();
-                        self.state = OscScanState::Ground;
+                        self.state = VtScanState::Ground;
                     }
                     b']' => {
                         self.buf.clear();
-                        self.state = OscScanState::Osc;
+                        self.state = VtScanState::Osc;
+                    }
+                    b'[' => {
+                        self.buf.clear();
+                        self.state = VtScanState::Csi;
                     }
                     0x1b => {}
                     _ => {
                         self.buf.clear();
-                        self.state = OscScanState::Ground;
+                        self.state = VtScanState::Ground;
                     }
                 },
-                OscScanState::OscOverflow => match b {
-                    0x07 => self.state = OscScanState::Ground,
-                    0x1b => self.state = OscScanState::OscOverflowEsc,
+                VtScanState::OscOverflow => match b {
+                    0x07 => self.state = VtScanState::Ground,
+                    0x1b => self.state = VtScanState::OscOverflowEsc,
                     _ => {}
                 },
-                OscScanState::OscOverflowEsc => match b {
-                    b'\\' | 0x07 => self.state = OscScanState::Ground,
+                VtScanState::OscOverflowEsc => match b {
+                    b'\\' | 0x07 => self.state = VtScanState::Ground,
                     b']' => {
                         self.buf.clear();
-                        self.state = OscScanState::Osc;
+                        self.state = VtScanState::Osc;
+                    }
+                    b'[' => {
+                        self.buf.clear();
+                        self.state = VtScanState::Csi;
                     }
                     0x1b => {}
-                    _ => self.state = OscScanState::OscOverflow,
+                    _ => self.state = VtScanState::OscOverflow,
+                },
+                VtScanState::Csi => match b {
+                    0x40..=0x7E => {
+                        if let Some(ev) = parse_csi_extension(&self.buf, b) {
+                            on_emit(ev);
+                        }
+                        self.buf.clear();
+                        self.state = VtScanState::Ground;
+                    }
+                    0x1b => {
+                        self.buf.clear();
+                        self.state = VtScanState::Esc;
+                    }
+                    0x20..=0x3F => {
+                        if self.buf.len() < MAX_CSI_BYTES {
+                            self.buf.push(b);
+                        } else {
+                            self.buf.clear();
+                            self.state = VtScanState::CsiOverflow;
+                        }
+                    }
+                    _ => {
+                        self.buf.clear();
+                        self.state = VtScanState::Ground;
+                    }
+                },
+                VtScanState::CsiOverflow => match b {
+                    0x40..=0x7E => self.state = VtScanState::Ground,
+                    0x1b => self.state = VtScanState::Esc,
+                    _ => {}
                 },
             }
         }
@@ -3005,14 +3326,39 @@ fn sanitize_osc_text(raw: &str, max_chars: usize) -> String {
         .collect()
 }
 
-fn parse_osc_notification(payload: &[u8]) -> Option<(Option<String>, String)> {
+fn parse_osc_9_4_progress(rest: &str) -> Option<TabProgress> {
+    let body = if rest == "4" {
+        ""
+    } else {
+        rest.strip_prefix("4;")?
+    };
+    if body.is_empty() {
+        return Some(TabProgress::None);
+    }
+    let mut parts = body.split(';');
+    let state = parts.next()?.trim();
+    let pct = parts.next().and_then(|p| p.trim().parse::<u8>().ok());
+    match state {
+        "0" => Some(TabProgress::None),
+        "1" => Some(TabProgress::Normal(pct.unwrap_or(0).min(100))),
+        "2" => Some(TabProgress::Error(pct.unwrap_or(100).min(100))),
+        "3" => Some(TabProgress::Indeterminate),
+        "4" => Some(TabProgress::Paused(pct.unwrap_or(100).min(100))),
+        _ => None,
+    }
+}
+
+fn parse_osc_extension(payload: &[u8]) -> Option<VtExtensionEvent<'_>> {
     let text = std::str::from_utf8(payload).ok()?;
     if let Some(rest) = text.strip_prefix("9;") {
-        if rest.starts_with("4;") {
-            return None;
+        if rest == "4" || rest.starts_with("4;") {
+            return parse_osc_9_4_progress(rest).map(VtExtensionEvent::Progress);
         }
         let body = sanitize_osc_text(rest, 200);
-        return (!body.is_empty()).then_some((None, body));
+        return (!body.is_empty()).then_some(VtExtensionEvent::Notification { title: None, body });
+    }
+    if let Some(rest) = text.strip_prefix("22;") {
+        return Some(VtExtensionEvent::PointerShape(rest));
     }
     if let Some(rest) = text.strip_prefix("777;notify;") {
         if let Some((raw_title, raw_body)) = rest.split_once(';') {
@@ -3020,23 +3366,128 @@ fn parse_osc_notification(payload: &[u8]) -> Option<(Option<String>, String)> {
             let body = sanitize_osc_text(raw_body, 200);
             let opt_title = (!title.is_empty()).then_some(title);
             return if !body.is_empty() {
-                Some((opt_title, body))
+                Some(VtExtensionEvent::Notification {
+                    title: opt_title,
+                    body,
+                })
             } else {
-                opt_title.map(|t| (None, t))
+                opt_title.map(|body| VtExtensionEvent::Notification { title: None, body })
             };
         }
         let body = sanitize_osc_text(rest, 200);
-        return (!body.is_empty()).then_some((None, body));
+        return (!body.is_empty()).then_some(VtExtensionEvent::Notification { title: None, body });
     }
     None
 }
 
-struct PtyNotify<'a> {
-    osc: &'a mut OscNotifyScanner,
+fn parse_csi_extension(params: &[u8], final_byte: u8) -> Option<VtExtensionEvent<'static>> {
+    match (params, final_byte) {
+        (b"?996", b'n') => Some(VtExtensionEvent::ColorSchemeQuery),
+        (b"?2031$", b'p') => Some(VtExtensionEvent::ColorSchemeModeQuery),
+        (_, b'h' | b'l') => {
+            let private = params.strip_prefix(b"?")?;
+            private
+                .split(|&b| b == b';')
+                .any(|p| p == b"2031")
+                .then_some(VtExtensionEvent::ColorSchemeNotify(final_byte == b'h'))
+        }
+        _ => None,
+    }
+}
+
+fn parse_pointer_list(list: &str) -> Option<PointerShape> {
+    list.split(',').find_map(PointerShape::parse_name)
+}
+
+struct PtyExtensionState<'a> {
+    pointer_stack: &'a mut Vec<Option<PointerShape>>,
+    mode_2031: &'a mut bool,
     title: &'a Arc<FairMutex<String>>,
     has_bell: &'a Arc<AtomicBool>,
     is_active_visible: &'a Arc<AtomicBool>,
+    progress: &'a Arc<AtomicU16>,
+    pointer_shape: &'a Arc<AtomicU8>,
+    color_scheme_notify: &'a Arc<AtomicBool>,
+    color_scheme: &'a Arc<AtomicU8>,
     on_notify: &'a NotifyCallback,
+    write_queue: &'a mut VecDeque<(Vec<u8>, usize)>,
+}
+
+fn apply_vt_extension_event(ev: VtExtensionEvent<'_>, ext: &mut PtyExtensionState<'_>) {
+    match ev {
+        VtExtensionEvent::Notification { title, body } => {
+            if !ext.is_active_visible.load(Ordering::Relaxed) {
+                ext.has_bell.store(true, Ordering::Release);
+            }
+            (ext.on_notify)(TerminalNotification {
+                title: title.unwrap_or_else(|| ext.title.lock().clone()),
+                body,
+            });
+        }
+        VtExtensionEvent::Progress(prog) => {
+            ext.progress.store(prog.encode(), Ordering::Release);
+        }
+        VtExtensionEvent::PointerShape(payload) => {
+            if payload.is_empty() {
+                ext.pointer_stack.clear();
+                ext.pointer_shape
+                    .store(PointerShape::encode(None), Ordering::Release);
+            } else if let Some(query) = payload.strip_prefix('?') {
+                let mut reply = String::from("\x1b]22;");
+                for (idx, tok) in query.split(',').enumerate() {
+                    if idx > 0 {
+                        reply.push(',');
+                    }
+                    reply.push(if PointerShape::parse_name(tok).is_some() {
+                        '1'
+                    } else {
+                        '0'
+                    });
+                }
+                reply.push_str("\x1b\\");
+                ext.write_queue.push_back((reply.into_bytes(), 0));
+            } else if let Some(push_list) = payload.strip_prefix('>') {
+                let current = PointerShape::decode(ext.pointer_shape.load(Ordering::Relaxed));
+                if ext.pointer_stack.len() >= MAX_POINTER_STACK {
+                    ext.pointer_stack.remove(0);
+                }
+                ext.pointer_stack.push(current);
+                let next = parse_pointer_list(push_list);
+                ext.pointer_shape
+                    .store(PointerShape::encode(next), Ordering::Release);
+            } else if payload == "<" {
+                let popped = ext.pointer_stack.pop().flatten();
+                ext.pointer_shape
+                    .store(PointerShape::encode(popped), Ordering::Release);
+            } else if let Some(shape) = parse_pointer_list(payload) {
+                ext.pointer_shape
+                    .store(PointerShape::encode(Some(shape)), Ordering::Release);
+            }
+        }
+        VtExtensionEvent::ColorSchemeQuery => {
+            let scheme = ColorScheme::from_u8(ext.color_scheme.load(Ordering::Relaxed));
+            ext.write_queue
+                .push_back((scheme.color_scheme_report_bytes().to_vec(), 0));
+        }
+        VtExtensionEvent::ColorSchemeNotify(enabled) => {
+            *ext.mode_2031 = enabled;
+            ext.color_scheme_notify.store(enabled, Ordering::Release);
+        }
+        VtExtensionEvent::ColorSchemeModeQuery => {
+            let status = if *ext.mode_2031 { 1 } else { 2 };
+            ext.write_queue
+                .push_back((format!("\x1b[?2031;{status}$y").into_bytes(), 0));
+        }
+        VtExtensionEvent::Reset => {
+            ext.progress
+                .store(TabProgress::None.encode(), Ordering::Release);
+            ext.pointer_stack.clear();
+            ext.pointer_shape
+                .store(PointerShape::encode(None), Ordering::Release);
+            *ext.mode_2031 = false;
+            ext.color_scheme_notify.store(false, Ordering::Release);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3051,6 +3502,10 @@ fn run_pty_loop(
     is_active_visible: Arc<AtomicBool>,
     title: Arc<FairMutex<String>>,
     has_bell: Arc<AtomicBool>,
+    progress: Arc<AtomicU16>,
+    pointer_shape: Arc<AtomicU8>,
+    color_scheme_notify: Arc<AtomicBool>,
+    color_scheme: Arc<AtomicU8>,
     on_notify: NotifyCallback,
 ) {
     let poll_opts = PollMode::Level;
@@ -3065,7 +3520,9 @@ fn run_pty_loop(
 
     let mut events = Events::new();
     let mut parser: Processor = Processor::new();
-    let mut osc_scanner = OscNotifyScanner::new();
+    let mut scanner = VtExtensionScanner::new();
+    let mut pointer_stack: Vec<Option<PointerShape>> = Vec::new();
+    let mut mode_2031 = false;
     let mut write_queue: VecDeque<(Vec<u8>, usize)> = VecDeque::new();
     let mut buf = [0u8; READ_CHUNK_SIZE];
 
@@ -3121,7 +3578,6 @@ fn run_pty_loop(
 
         let mut child_exited = false;
         let mut readable = false;
-        let mut writable = false;
 
         for ev in events.iter() {
             match ev.key {
@@ -3130,25 +3586,26 @@ fn run_pty_loop(
                         child_exited = true;
                     }
                 }
-                PTY_READ_WRITE_TOKEN => {
-                    if ev.readable {
-                        readable = true;
-                    }
-                    if ev.writable {
-                        writable = true;
-                    }
+                PTY_READ_WRITE_TOKEN if ev.readable => {
+                    readable = true;
                 }
                 _ => {}
             }
         }
 
         if readable || child_exited {
-            let mut notify = PtyNotify {
-                osc: &mut osc_scanner,
+            let mut ext = PtyExtensionState {
+                pointer_stack: &mut pointer_stack,
+                mode_2031: &mut mode_2031,
                 title: &title,
                 has_bell: &has_bell,
                 is_active_visible: &is_active_visible,
+                progress: &progress,
+                pointer_shape: &pointer_shape,
+                color_scheme_notify: &color_scheme_notify,
+                color_scheme: &color_scheme,
                 on_notify: &on_notify,
+                write_queue: &mut write_queue,
             };
             let (did_output, hit_eof_or_err) = drain_pty_read(
                 &mut pty,
@@ -3156,22 +3613,24 @@ fn run_pty_loop(
                 &mut parser,
                 &shared,
                 hot_limit,
-                &mut notify,
+                &mut scanner,
+                &mut ext,
             );
             if did_output {
                 notify_repaint(&wakeup, &is_active_visible);
             }
             if child_exited || hit_eof_or_err {
+                progress.store(TabProgress::None.encode(), Ordering::Release);
+                pointer_shape.store(PointerShape::encode(None), Ordering::Release);
                 exited.store(true, Ordering::Release);
                 notify_repaint(&wakeup, &is_active_visible);
                 break 'event_loop;
             }
         }
 
-        if writable
-            && !write_queue.is_empty()
-            && flush_pty_writes(&mut pty, &mut write_queue).is_err()
-        {
+        if !write_queue.is_empty() && flush_pty_writes(&mut pty, &mut write_queue).is_err() {
+            progress.store(TabProgress::None.encode(), Ordering::Release);
+            pointer_shape.store(PointerShape::encode(None), Ordering::Release);
             exited.store(true, Ordering::Release);
             notify_repaint(&wakeup, &is_active_visible);
             break 'event_loop;
@@ -3193,7 +3652,8 @@ fn drain_pty_read(
     parser: &mut Processor,
     shared: &Arc<FairMutex<SharedTerminal>>,
     hot_limit: usize,
-    notify: &mut PtyNotify<'_>,
+    scanner: &mut VtExtensionScanner,
+    ext: &mut PtyExtensionState<'_>,
 ) -> (bool, bool) {
     let mut did_output = false;
     let mut total_bytes = 0;
@@ -3238,14 +3698,8 @@ fn drain_pty_read(
                         state.mouse_stuck.sync_mode(mouse_mode_on);
                     }
                 }
-                notify.osc.advance(chunk, |opt_title, body| {
-                    if !notify.is_active_visible.load(Ordering::Relaxed) {
-                        notify.has_bell.store(true, Ordering::Release);
-                    }
-                    (notify.on_notify)(TerminalNotification {
-                        title: opt_title.unwrap_or_else(|| notify.title.lock().clone()),
-                        body,
-                    });
+                scanner.advance(chunk, |ev| {
+                    apply_vt_extension_event(ev, ext);
                 });
                 did_output = true;
                 total_bytes += n;
@@ -3909,40 +4363,226 @@ mod tests {
     }
 
     #[test]
-    fn osc_notify_scanner_parses_osc9_osc777_chunk_splits_and_ignores_progress() {
-        let mut scanner = OscNotifyScanner::new();
-        let mut seen = Vec::new();
+    fn vt_extension_scanner_parses_osc9_osc777_progress_and_handles_overflow() {
+        let mut scanner = VtExtensionScanner::new();
+        let mut notifs = Vec::new();
+        let mut progs = Vec::new();
 
-        // Standard OSC 9 (BEL) and OSC 9 (ST), plus progress sequence (ignored).
+        // Standard OSC 9 (BEL), OSC 9;4 progress, and OSC 9 (ST).
         scanner.advance(
             b"hello\x1b]9;Build done\x07mid\x1b]9;4;1;50\x07\x1b]9;Deploy\tready\x1b\\",
-            |t, b| seen.push((t, b)),
+            |ev| match ev {
+                VtExtensionEvent::Notification { title, body } => notifs.push((title, body)),
+                VtExtensionEvent::Progress(p) => progs.push(p),
+                _ => {}
+            },
         );
         assert_eq!(
-            seen,
+            notifs,
             vec![
                 (None, "Build done".to_owned()),
                 (None, "Deploy ready".to_owned()),
             ]
         );
-        seen.clear();
+        assert_eq!(progs, vec![TabProgress::Normal(50)]);
+        notifs.clear();
+        progs.clear();
 
         // OSC 777;notify;title;body split across 1-byte chunks + oversized OSC recovery.
         let mut stream = Vec::new();
         stream.extend_from_slice(b"\x1b]777;notify;Cargo;Tests\npassed\x07");
         stream.extend_from_slice(b"\x1b]9;");
-        stream.extend(std::iter::repeat_n(b'x', MAX_OSC_NOTIFY_BYTES + 64));
+        stream.extend(std::iter::repeat_n(b'x', MAX_OSC_BYTES + 64));
         stream.extend_from_slice(b"\x07\x1b]9;After overflow\x07");
 
         for byte in stream.chunks(1) {
-            scanner.advance(byte, |t, b| seen.push((t, b)));
+            scanner.advance(byte, |ev| {
+                if let VtExtensionEvent::Notification { title, body } = ev {
+                    notifs.push((title, body));
+                }
+            });
         }
         assert_eq!(
-            seen,
+            notifs,
             vec![
                 (Some("Cargo".to_owned()), "Tests passed".to_owned()),
                 (None, "After overflow".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn vt_extension_state_handles_progress_osc22_color_scheme_and_reset() {
+        let mut scanner = VtExtensionScanner::new();
+        let mut pointer_stack = Vec::new();
+        let mut mode_2031 = false;
+        let title = Arc::new(FairMutex::new("zsh".to_owned()));
+        let has_bell = Arc::new(AtomicBool::new(false));
+        let is_active_visible = Arc::new(AtomicBool::new(true));
+        let progress = Arc::new(AtomicU16::new(TabProgress::None.encode()));
+        let pointer_shape = Arc::new(AtomicU8::new(PointerShape::encode(None)));
+        let color_scheme_notify = Arc::new(AtomicBool::new(false));
+        let color_scheme = Arc::new(AtomicU8::new(ColorScheme::MacosTerminal.to_u8()));
+        let notified = Arc::new(FairMutex::new(Vec::<TerminalNotification>::new()));
+        let notified_clone = Arc::clone(&notified);
+        let on_notify: NotifyCallback = Arc::new(move |n| notified_clone.lock().push(n));
+        let mut write_queue = VecDeque::new();
+
+        let feed = |bytes: &[u8],
+                    scanner: &mut VtExtensionScanner,
+                    pointer_stack: &mut Vec<Option<PointerShape>>,
+                    mode_2031: &mut bool,
+                    write_queue: &mut VecDeque<(Vec<u8>, usize)>| {
+            let mut ext = PtyExtensionState {
+                pointer_stack,
+                mode_2031,
+                title: &title,
+                has_bell: &has_bell,
+                is_active_visible: &is_active_visible,
+                progress: &progress,
+                pointer_shape: &pointer_shape,
+                color_scheme_notify: &color_scheme_notify,
+                color_scheme: &color_scheme,
+                on_notify: &on_notify,
+                write_queue,
+            };
+            scanner.advance(bytes, |ev| apply_vt_extension_event(ev, &mut ext));
+        };
+
+        // OSC 9;4 progress states, clamping, and defaults.
+        feed(
+            b"\x1b]9;4;1;140\x07",
+            &mut scanner,
+            &mut pointer_stack,
+            &mut mode_2031,
+            &mut write_queue,
+        );
+        assert_eq!(
+            TabProgress::decode(progress.load(Ordering::Acquire)),
+            TabProgress::Normal(100)
+        );
+        feed(
+            b"\x1b]9;4;2\x07",
+            &mut scanner,
+            &mut pointer_stack,
+            &mut mode_2031,
+            &mut write_queue,
+        );
+        assert_eq!(
+            TabProgress::decode(progress.load(Ordering::Acquire)),
+            TabProgress::Error(100)
+        );
+        feed(
+            b"\x1b]9;4;3\x07",
+            &mut scanner,
+            &mut pointer_stack,
+            &mut mode_2031,
+            &mut write_queue,
+        );
+        assert_eq!(
+            TabProgress::decode(progress.load(Ordering::Acquire)),
+            TabProgress::Indeterminate
+        );
+        feed(
+            b"\x1b]9;4;4;42\x07",
+            &mut scanner,
+            &mut pointer_stack,
+            &mut mode_2031,
+            &mut write_queue,
+        );
+        assert_eq!(
+            TabProgress::decode(progress.load(Ordering::Acquire)),
+            TabProgress::Paused(42)
+        );
+        assert!(notified.lock().is_empty());
+
+        // OSC 22 set, fallback list, push, pop, cap, and query.
+        feed(
+            b"\x1b]22;unknown_cursor,pointer\x07",
+            &mut scanner,
+            &mut pointer_stack,
+            &mut mode_2031,
+            &mut write_queue,
+        );
+        assert_eq!(
+            PointerShape::decode(pointer_shape.load(Ordering::Acquire)),
+            Some(PointerShape::Pointer)
+        );
+        feed(
+            b"\x1b]22;>wait\x1b\\",
+            &mut scanner,
+            &mut pointer_stack,
+            &mut mode_2031,
+            &mut write_queue,
+        );
+        assert_eq!(
+            PointerShape::decode(pointer_shape.load(Ordering::Acquire)),
+            Some(PointerShape::Wait)
+        );
+        feed(
+            b"\x1b]22;<\x07",
+            &mut scanner,
+            &mut pointer_stack,
+            &mut mode_2031,
+            &mut write_queue,
+        );
+        assert_eq!(
+            PointerShape::decode(pointer_shape.load(Ordering::Acquire)),
+            Some(PointerShape::Pointer)
+        );
+        feed(
+            b"\x1b]22;?pointer,bogus,col-resize\x07",
+            &mut scanner,
+            &mut pointer_stack,
+            &mut mode_2031,
+            &mut write_queue,
+        );
+        assert_eq!(
+            write_queue.pop_front().map(|(b, _)| b),
+            Some(b"\x1b]22;1,0,1\x1b\\".to_vec())
+        );
+
+        // CSI ? 996 n and Mode 2031 across 1-byte chunks + DECRQM.
+        let seq = b"\x1b[?996n\x1b[?1004;2031h\x1b[?2031$p";
+        for chunk in seq.chunks(1) {
+            feed(
+                chunk,
+                &mut scanner,
+                &mut pointer_stack,
+                &mut mode_2031,
+                &mut write_queue,
+            );
+        }
+        assert!(color_scheme_notify.load(Ordering::Acquire));
+        assert_eq!(
+            write_queue.pop_front().map(|(b, _)| b),
+            Some(b"\x1b[?997;1n".to_vec())
+        );
+        assert_eq!(
+            write_queue.pop_front().map(|(b, _)| b),
+            Some(b"\x1b[?2031;1$y".to_vec())
+        );
+
+        // ESC c resets progress, pointer shape/stack, and mode 2031.
+        feed(
+            b"\x1bc\x1b[?2031$p",
+            &mut scanner,
+            &mut pointer_stack,
+            &mut mode_2031,
+            &mut write_queue,
+        );
+        assert_eq!(
+            TabProgress::decode(progress.load(Ordering::Acquire)),
+            TabProgress::None
+        );
+        assert_eq!(
+            PointerShape::decode(pointer_shape.load(Ordering::Acquire)),
+            None
+        );
+        assert!(!color_scheme_notify.load(Ordering::Acquire));
+        assert_eq!(
+            write_queue.pop_front().map(|(b, _)| b),
+            Some(b"\x1b[?2031;2$y".to_vec())
         );
     }
 
@@ -4366,5 +5006,66 @@ mod tests {
         let row1 = row_to_stored_line(&term.grid()[Line(1)], term.colors());
         assert_eq!(row0.text, "kept");
         assert_eq!(row1.text, "a [2Jb ]0;evil c");
+    }
+
+    #[test]
+    fn underline_styles_and_colors_survive_sgr_replay_roundtrip() {
+        let (pty_tx, _pty_rx) = mpsc::channel();
+        let proxy = TabEventProxy {
+            title: Arc::new(FairMutex::new("zsh".to_owned())),
+            default_title: "zsh".to_owned(),
+            pty_tx,
+            poller: Arc::new(Poller::new().expect("poller")),
+            exited: Arc::new(AtomicBool::new(false)),
+            wakeup: Arc::new(|| {}),
+            is_active_visible: Arc::new(AtomicBool::new(false)),
+            has_bell: Arc::new(AtomicBool::new(false)),
+            on_notify: Arc::new(|_| {}),
+            color_scheme: Arc::new(AtomicU8::new(ColorScheme::default().to_u8())),
+        };
+        let mut term = Term::new(
+            alacritty_terminal::term::Config::default(),
+            &TabDimensions::new(40, 4),
+            proxy,
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(
+            &mut term,
+            b"\x1b[4:3;58;2;255;80;60merr\x1b[4:5;58;5;4mdsh\x1b[0m",
+        );
+
+        let stored = row_to_stored_line(&term.grid()[Line(0)], term.colors());
+        assert_eq!(stored.runs[0].style.underline, UnderlineStyle::Curly);
+        assert_eq!(
+            stored.runs[0].style.underline_color,
+            StoredColor::Rgb(RgbColor {
+                r: 255,
+                g: 80,
+                b: 60
+            })
+        );
+        assert_eq!(stored.runs[1].style.underline, UnderlineStyle::Dashed);
+        assert_eq!(stored.runs[1].style.underline_color, StoredColor::Ansi(4));
+
+        // Replay into a fresh terminal and verify both underline style and color persist.
+        let mut term2 = Term::new(
+            alacritty_terminal::term::Config::default(),
+            &TabDimensions::new(40, 4),
+            TabEventProxy {
+                title: Arc::new(FairMutex::new("zsh".to_owned())),
+                default_title: "zsh".to_owned(),
+                pty_tx: mpsc::channel().0,
+                poller: Arc::new(Poller::new().expect("poller")),
+                exited: Arc::new(AtomicBool::new(false)),
+                wakeup: Arc::new(|| {}),
+                is_active_visible: Arc::new(AtomicBool::new(false)),
+                has_bell: Arc::new(AtomicBool::new(false)),
+                on_notify: Arc::new(|_| {}),
+                color_scheme: Arc::new(AtomicU8::new(ColorScheme::default().to_u8())),
+            },
+        );
+        replay_stored_lines(&mut term2, std::slice::from_ref(&stored));
+        let replayed = row_to_stored_line(&term2.grid()[Line(0)], term2.colors());
+        assert_eq!(replayed, stored);
     }
 }
