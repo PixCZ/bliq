@@ -1006,6 +1006,25 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(s))
 }
 
+/// Returns `true` when the PTY's foreground line discipline is waiting for hidden line input
+/// (`ICANON && !ECHO`, e.g. `sudo`, `ssh` password prompt, `passwd`, `read -s`).
+pub fn is_password_input_mode(pty_master_fd: i32) -> bool {
+    if pty_master_fd < 0 {
+        return false;
+    }
+    // SAFETY: `libc::termios` is a plain C struct where zero-init is valid before `tcgetattr` fills it.
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `pty_master_fd` is an open PTY master fd and `&mut termios` points to valid storage.
+    if unsafe { libc::tcgetattr(pty_master_fd, &mut termios) } != 0 {
+        return false;
+    }
+    is_password_lflag(termios.c_lflag)
+}
+
+fn is_password_lflag(lflag: libc::tcflag_t) -> bool {
+    (lflag & libc::ICANON) != 0 && (lflag & libc::ECHO) == 0
+}
+
 /// Returns the basename of the non-shell foreground process running on this PTY, if any.
 /// Falls back to `"running process"` when a foreground process group exists but `argv` cannot
 /// be read (for example `sudo` / root-owned processes).
@@ -1693,6 +1712,14 @@ fn xml_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_password_input_mode_only_for_canonical_no_echo() {
+        assert!(is_password_lflag(libc::ICANON));
+        assert!(!is_password_lflag(libc::ICANON | libc::ECHO));
+        assert!(!is_password_lflag(0));
+        assert!(!is_password_lflag(libc::ECHO));
+    }
 
     #[test]
     fn detects_fullscreen_windows_but_not_zoomed_ones() {

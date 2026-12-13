@@ -109,12 +109,14 @@ impl QuakeApp {
                 KeyAction::FocusLeftPane => {
                     if self.tabs.focus_pane(PaneSide::Left) {
                         self.scroll_accum = 0.0;
+                        self.sync_search_pane();
                         self.request_redraw();
                     }
                 }
                 KeyAction::FocusRightPane => {
                     if self.tabs.focus_pane(PaneSide::Right) {
                         self.scroll_accum = 0.0;
+                        self.sync_search_pane();
                         self.request_redraw();
                     }
                 }
@@ -122,16 +124,19 @@ impl QuakeApp {
                 KeyAction::NextTab => {
                     self.scroll_accum = 0.0;
                     self.tabs.next_tab();
+                    self.sync_search_pane();
                     self.request_redraw();
                 }
                 KeyAction::PrevTab => {
                     self.scroll_accum = 0.0;
                     self.tabs.prev_tab();
+                    self.sync_search_pane();
                     self.request_redraw();
                 }
                 KeyAction::SelectTab(idx) => {
                     self.scroll_accum = 0.0;
                     self.tabs.select_tab(idx);
+                    self.sync_search_pane();
                     self.request_redraw();
                 }
                 KeyAction::ScrollPageUp => {

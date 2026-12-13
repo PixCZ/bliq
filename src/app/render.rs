@@ -130,6 +130,7 @@ impl QuakeApp {
         };
         let active_preedit = (!self.search.active && !self.ime_preedit.is_empty())
             .then_some(self.ime_preedit.as_str());
+        let terminal_focused = !self.search.active && self.pending_close.is_none();
         let left_overlays = PaneOverlays {
             search: active_search.filter(|_| focused_side == PaneSide::Left),
             hovered_link: link_spans_for(PaneSide::Left),
@@ -140,8 +141,7 @@ impl QuakeApp {
             gpu,
             &left_snap,
             layout.left,
-            focused_side == PaneSide::Left,
-            is_split,
+            terminal_focused && focused_side == PaneSide::Left,
             &theme,
             left_overlays,
         ) {
@@ -158,8 +158,7 @@ impl QuakeApp {
                 gpu,
                 rsnap,
                 rrect,
-                focused_side == PaneSide::Right,
-                true,
+                terminal_focused && focused_side == PaneSide::Right,
                 &theme,
                 right_overlays,
             ) {
@@ -540,17 +539,14 @@ impl QuakeApp {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "rendering helper groups pane geometry, theme, and overlay slices"
-)]
+/// `is_focused` is false for the inactive split pane and while the search or close-prompt bar owns
+/// keyboard input, so the cursor dims to a hollow block whenever typing would not reach this pane.
 fn render_pane(
     instances: &mut Vec<QuadInstance>,
     gpu: &mut GpuState,
     snapshot: &TerminalSnapshot,
     pane: PaneRect,
     is_focused: bool,
-    is_split: bool,
     theme: &PaneRenderTheme,
     overlays: PaneOverlays<'_>,
 ) -> Option<HitRect> {
@@ -787,26 +783,41 @@ fn render_pane(
     {
         let cx = pane.x + (cursor.col as f32) * theme.cell_w;
         let cy = pane.y + (cursor.row as f32) * theme.cell_h;
-        let (shape, color) = if is_split && !is_focused {
-            (
-                CursorShape::HollowBlock,
-                [TEXT_MUTED[0], TEXT_MUTED[1], TEXT_MUTED[2], 0.55],
-            )
+        if snapshot.password_input {
+            let alpha = if is_focused { 1.0 } else { 0.55 };
+            gpu.push_glyph(
+                instances,
+                GlyphKey {
+                    ch: '🔒',
+                    bold: false,
+                    italic: false,
+                },
+                cx,
+                cy,
+                [1.0, 1.0, 1.0, alpha],
+            );
         } else {
-            let c = if cursor.shape == CursorShape::Block {
-                theme.cursor_block_color
+            let (shape, color) = if !is_focused {
+                (
+                    CursorShape::HollowBlock,
+                    [TEXT_MUTED[0], TEXT_MUTED[1], TEXT_MUTED[2], 0.55],
+                )
             } else {
-                theme.cursor_color
+                let c = if cursor.shape == CursorShape::Block {
+                    theme.cursor_block_color
+                } else {
+                    theme.cursor_color
+                };
+                (cursor.shape, c)
             };
-            (cursor.shape, c)
-        };
-        push_cursor(
-            instances,
-            [cx, cy, theme.cell_w, theme.cell_h],
-            theme.scale,
-            shape,
-            color,
-        );
+            push_cursor(
+                instances,
+                [cx, cy, theme.cell_w, theme.cell_h],
+                theme.scale,
+                shape,
+                color,
+            );
+        }
     }
 
     if snapshot.scroll_offset == 0 {
@@ -942,19 +953,40 @@ fn render_search_bar(
         bar_h,
         triple_rgba(pal.tab_active_bg, 0.96),
     );
-    let accent_h = scale.round().max(1.0);
+    // A full accent frame marks the bar as the keyboard focus, not just a passive overlay.
+    let border = scale.round().max(1.0);
+    let focus = triple_rgba(pal.selection_bg, 0.90);
+    GpuState::push_rect(instances, bar_x, bar_y, bar_w, border * 2.0, focus);
     GpuState::push_rect(
         instances,
         bar_x,
-        bar_y,
+        bar_y + bar_h - border,
         bar_w,
-        accent_h,
-        triple_rgba(pal.selection_bg, 0.85),
+        border,
+        focus,
+    );
+    GpuState::push_rect(instances, bar_x, bar_y, border, bar_h, focus);
+    GpuState::push_rect(
+        instances,
+        bar_x + bar_w - border,
+        bar_y,
+        border,
+        bar_h,
+        focus,
     );
 
     let inner_y = bar_y + pad_y;
     let text_y = inner_y + ((inner_h - cell_h) * 0.5).floor();
     let input_x = bar_x + pad_x;
+    let outline = triple_rgba(pal.selection_bg, 0.70);
+    GpuState::push_rect(
+        instances,
+        input_x - border,
+        inner_y - border,
+        input_w + border * 2.0,
+        inner_h + border * 2.0,
+        outline,
+    );
     GpuState::push_rect(
         instances,
         input_x,
@@ -1028,7 +1060,7 @@ fn render_search_bar(
         caret_y,
         caret_w,
         caret_h,
-        triple_rgba(pal.cursor, 0.9),
+        triple_rgba(pal.cursor, 1.0),
     );
 
     let mut cx = input_x + input_w + gap;

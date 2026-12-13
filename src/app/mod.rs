@@ -140,6 +140,8 @@ struct SearchState {
     current: usize,
     pane_side: PaneSide,
     tab_generation: u64,
+    /// Pane the search was opened in; switching to any other pane closes the search.
+    pane_id: Option<u64>,
 }
 
 impl Default for SearchState {
@@ -152,6 +154,7 @@ impl Default for SearchState {
             current: 0,
             pane_side: PaneSide::Left,
             tab_generation: 0,
+            pane_id: None,
         }
     }
 }
@@ -612,7 +615,9 @@ impl QuakeApp {
                 } else {
                     self.save_session_async();
                 }
-            } else if self.search.active {
+            }
+            self.sync_search_pane();
+            if self.search.active {
                 self.refresh_search(false);
             }
         }
@@ -648,9 +653,7 @@ impl QuakeApp {
         {
             log::error!("Failed to open new tab: {err}");
         }
-        if self.search.active {
-            self.refresh_search(false);
-        }
+        self.sync_search_pane();
         self.request_redraw();
     }
 
@@ -679,9 +682,7 @@ impl QuakeApp {
             Arc::clone(&self.wakeup),
         ) {
             Ok(true) => {
-                if self.search.active {
-                    self.refresh_search(false);
-                }
+                self.sync_search_pane();
                 self.request_redraw();
             }
             Ok(false) => {}
@@ -959,9 +960,7 @@ impl QuakeApp {
                 self.hovered_link = None;
                 self.pending_close = None;
                 self.tabs.select_tab(idx);
-                if self.search.active {
-                    self.refresh_search(false);
-                }
+                self.sync_search_pane();
                 self.request_redraw();
             }
             UiAction::CloseTab(idx) => self.request_close_tab(idx),
@@ -1064,6 +1063,7 @@ impl QuakeApp {
         if self.tabs.is_empty() {
             self.hide_window();
         } else {
+            self.sync_search_pane();
             if self.search.active {
                 self.refresh_search(false);
             }
@@ -1082,12 +1082,22 @@ impl QuakeApp {
             }
         }
         self.search.active = true;
+        self.search.pane_id = self.tabs.active_tab().map(TerminalTab::id);
         self.refresh_search(true);
+    }
+
+    /// Closes the search when the active pane is no longer the one it was opened in.
+    pub(super) fn sync_search_pane(&mut self) {
+        let active = self.tabs.active_tab().map(TerminalTab::id);
+        if should_close_search_for_pane(self.search.active, self.search.pane_id, active) {
+            self.close_search();
+        }
     }
 
     pub(super) fn close_search(&mut self) {
         self.search_seq.fetch_add(1, Ordering::AcqRel);
         self.search.active = false;
+        self.search.pane_id = None;
         self.search.matches.clear();
         self.search.truncated = false;
         self.request_redraw();
@@ -1545,6 +1555,14 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
     }
 }
 
+fn should_close_search_for_pane(
+    search_active: bool,
+    search_pane_id: Option<u64>,
+    active_pane_id: Option<u64>,
+) -> bool {
+    search_active && active_pane_id != search_pane_id
+}
+
 fn register_hotkey_from_config(
     manager: Option<&GlobalHotKeyManager>,
     spec: Option<&str>,
@@ -1732,4 +1750,19 @@ fn setup_menus(
     })));
 
     (tray_icon, context_menu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_closes_when_its_pane_is_no_longer_active() {
+        // Same pane stays open; an inactive search never needs closing.
+        assert!(!should_close_search_for_pane(true, Some(3), Some(3)));
+        assert!(!should_close_search_for_pane(false, None, Some(7)));
+        // Switching tabs/panes, opening a new tab, or closing the pane closes it.
+        assert!(should_close_search_for_pane(true, Some(3), Some(7)));
+        assert!(should_close_search_for_pane(true, Some(3), None));
+    }
 }

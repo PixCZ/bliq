@@ -272,14 +272,20 @@ impl QuakeApp {
             return;
         }
 
+        // Clicking into the terminal hands the keyboard back to it; other buttons over the search
+        // bar stay with the bar instead of reaching the pane underneath.
+        if state == ElementState::Pressed && in_terminal && self.search.active {
+            if self.hit_rects.iter().any(|r| r.contains(px, py)) {
+                return;
+            }
+            self.close_search();
+        }
+
         let hovered = layout.hit_pane(px);
         if state == ElementState::Pressed && in_terminal && self.tabs.focus_pane(hovered.side) {
             self.scroll_accum = 0.0;
             self.click_streak = 0;
             self.last_click_cell = None;
-            if self.search.active {
-                self.refresh_search(false);
-            }
             self.request_redraw();
         }
 

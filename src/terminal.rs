@@ -328,6 +328,7 @@ pub struct TerminalSnapshot {
     pub scroll_offset: usize,
     pub title: String,
     pub exited: bool,
+    pub password_input: bool,
 }
 
 /// Resolves an `alacritty_terminal` color against the active palette, returning `None`
@@ -1494,12 +1495,18 @@ impl TerminalTab {
     /// Captures a render-ready snapshot of the visible viewport without retaining the terminal lock.
     pub fn snapshot(&mut self) -> TerminalSnapshot {
         let mut state = self.shared.lock();
-        let snap = build_snapshot(
+        let mut snap = build_snapshot(
             &mut state,
             self.title.lock().clone(),
             self.exited.load(Ordering::Acquire),
         );
         drop(state);
+        #[cfg(target_os = "macos")]
+        {
+            snap.password_input = !snap.exited
+                && !snap.mode.contains(TermMode::ALT_SCREEN)
+                && crate::macos::is_password_input_mode(self.master_fd);
+        }
         snap
     }
 
@@ -2309,6 +2316,7 @@ fn build_snapshot(state: &mut SharedTerminal, title: String, exited: bool) -> Te
         scroll_offset,
         title,
         exited,
+        password_input: false,
     }
 }
 
