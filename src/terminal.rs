@@ -12,11 +12,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use alacritty_terminal::event::{Event as TermEvent, EventListener, OnResize, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::index::{Column, Line, Point, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::{Term, TermMode, viewport_to_point};
+use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite, Pty};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use polling::{Event as PollEvent, Events, PollMode, Poller};
@@ -953,11 +953,48 @@ impl MouseStuckDetector {
     }
 }
 
+const MAX_SELECTION_WRAP_WALK: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SelectionAnchor {
+    line: i32,
+    col: usize,
+    side: Side,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalSelection {
+    ty: SelectionType,
+    start: SelectionAnchor,
+    end: SelectionAnchor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedSelection {
+    start_line: i32,
+    start_col: usize,
+    end_line: i32,
+    end_col: usize,
+    is_block: bool,
+    ty: SelectionType,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SelectionBounds {
+    topmost_line: i32,
+    bottommost_line: i32,
+    hot_lines: usize,
+    total_history: usize,
+    cols: usize,
+    rows: usize,
+}
+
 struct SharedTerminal {
     term: Term<TabEventProxy>,
     cold: ColdScrollback,
     scroll_offset: usize,
     last_scroll_up_at: Option<Instant>,
+    selection: Option<TerminalSelection>,
     /// Bumped on every output batch and scrollback clear; lets session saves skip unchanged panes.
     generation: u64,
     mouse_stuck: MouseStuckDetector,
@@ -1179,6 +1216,7 @@ impl TerminalTab {
             cold,
             scroll_offset: 0,
             last_scroll_up_at: None,
+            selection: None,
             generation: 0,
             mouse_stuck: MouseStuckDetector::default(),
         }));
@@ -1268,9 +1306,19 @@ impl TerminalTab {
         let _ = self.poller.notify();
 
         let mut state = self.shared.lock();
+        let old_cols = state.term.columns();
+        let old_hist = state.term.grid().history_size();
+        let alt = state.term.mode().contains(TermMode::ALT_SCREEN);
         state
             .term
             .resize(TabDimensions::new(cols as usize, rows as usize));
+        if old_cols != usize::from(cols) {
+            state.selection = None;
+        } else if !alt {
+            let new_hist = state.term.grid().history_size();
+            let delta = old_hist as i32 - new_hist as i32;
+            shift_selection(&mut state.selection, delta);
+        }
         clamp_scroll_offset(&mut state);
         state.generation = state.generation.wrapping_add(1);
     }
@@ -1323,21 +1371,25 @@ impl TerminalTab {
 
     pub fn start_selection(&mut self, col: usize, row: usize, side: Side, ty: SelectionType) {
         let mut state = self.shared.lock();
-        let point = clamp_viewport_point(&state, col, row);
-        state.term.selection = Some(Selection::new(ty, point, side));
+        let anchor = viewport_anchor(&mut state, col, row, side);
+        state.selection = Some(TerminalSelection {
+            ty,
+            start: anchor,
+            end: anchor,
+        });
     }
 
     pub fn update_selection(&mut self, col: usize, row: usize, side: Side) {
         let mut state = self.shared.lock();
-        let point = clamp_viewport_point(&state, col, row);
-        if let Some(selection) = state.term.selection.as_mut() {
-            selection.update(point, side);
+        let anchor = viewport_anchor(&mut state, col, row, side);
+        if let Some(selection) = state.selection.as_mut() {
+            selection.end = anchor;
         }
     }
 
     pub fn clear_selection(&mut self) {
         let mut state = self.shared.lock();
-        state.term.selection.take();
+        state.selection = None;
     }
 
     pub fn clear_scrollback(&mut self) {
@@ -1346,6 +1398,7 @@ impl TerminalTab {
         state.term.grid_mut().clear_history();
         state.scroll_offset = 0;
         state.last_scroll_up_at = None;
+        state.selection = None;
         state.generation = state.generation.wrapping_add(1);
         drop(state);
         // Otherwise the alt-screen shortcut in `export_saved_tab` keeps the pre-clear file, and
@@ -1356,17 +1409,13 @@ impl TerminalTab {
     }
 
     pub fn has_selection(&self) -> bool {
-        let state = self.shared.lock();
-        state
-            .term
-            .selection
-            .as_ref()
-            .and_then(|sel| sel.to_range(&state.term))
-            .is_some()
+        let mut state = self.shared.lock();
+        resolve_selection(&mut state).is_some()
     }
 
     pub fn selection_text(&self) -> Option<String> {
-        self.shared.lock().term.selection_to_string()
+        let mut state = self.shared.lock();
+        selection_text_shared(&mut state)
     }
 
     pub fn mode(&self) -> TermMode {
@@ -2302,7 +2351,7 @@ fn build_snapshot(state: &mut SharedTerminal, title: String, exited: bool) -> Te
         None
     };
 
-    let selection_ranges = compute_selection_ranges(&state.term, cols, rows, scroll_offset);
+    let selection_ranges = compute_selection_ranges(state, cols, rows, scroll_offset);
 
     TerminalSnapshot {
         lines,
@@ -3108,44 +3157,447 @@ fn update_scroll_offset_on_output(
     scroll_offset.saturating_add(added_hist).min(total_hist)
 }
 
-fn clamp_viewport_point(state: &SharedTerminal, col: usize, row: usize) -> Point {
+fn viewport_anchor(
+    state: &mut SharedTerminal,
+    col: usize,
+    row: usize,
+    side: Side,
+) -> SelectionAnchor {
+    clamp_scroll_offset(state);
     let clamped_row = row.min(state.term.screen_lines().saturating_sub(1));
     let clamped_col = col.min(state.term.columns().saturating_sub(1));
-    let safe_offset = state.scroll_offset.min(state.term.grid().history_size());
-    viewport_to_point(safe_offset, Point::new(clamped_row, Column(clamped_col)))
+    SelectionAnchor {
+        line: clamped_row as i32 - state.scroll_offset as i32,
+        col: clamped_col,
+        side,
+    }
+}
+
+fn shift_selection(selection: &mut Option<TerminalSelection>, delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    if let Some(sel) = selection.as_mut() {
+        sel.start.line = sel.start.line.saturating_add(delta);
+        sel.end.line = sel.end.line.saturating_add(delta);
+    }
+}
+
+fn is_selection_empty(sel: &TerminalSelection) -> bool {
+    match sel.ty {
+        SelectionType::Simple => {
+            let (mut start, mut end) = (sel.start, sel.end);
+            if (start.line, start.col) > (end.line, end.col) {
+                std::mem::swap(&mut start, &mut end);
+            }
+            start == end
+                || (start.side == Side::Right
+                    && end.side == Side::Left
+                    && start.line == end.line
+                    && start.col + 1 == end.col)
+        }
+        SelectionType::Block => {
+            let (start, end) = (sel.start, sel.end);
+            (start.col == end.col && start.side == end.side)
+                || (start.col + 1 == end.col && start.side == Side::Right && end.side == Side::Left)
+                || (end.col + 1 == start.col && start.side == Side::Left && end.side == Side::Right)
+        }
+        SelectionType::Semantic | SelectionType::Lines => false,
+    }
+}
+
+fn selection_bounds(state: &SharedTerminal) -> Option<SelectionBounds> {
+    let cols = state.term.columns();
+    let rows = state.term.screen_lines();
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    let alt = state.term.mode().contains(TermMode::ALT_SCREEN);
+    let hot_lines = if alt {
+        0
+    } else {
+        state.term.grid().history_size()
+    };
+    let cold_lines = if alt { 0 } else { state.cold.total_lines() };
+    let total_history = cold_lines + hot_lines;
+    Some(SelectionBounds {
+        topmost_line: -(total_history as i32),
+        bottommost_line: (rows - 1) as i32,
+        hot_lines,
+        total_history,
+        cols,
+        rows,
+    })
+}
+
+fn line_is_wrapped(
+    term: &Term<TabEventProxy>,
+    cold: &mut ColdScrollback,
+    line: i32,
+    bounds: SelectionBounds,
+) -> bool {
+    if line < -(bounds.hot_lines as i32) {
+        let Some(cold_idx) = usize::try_from(line + bounds.total_history as i32).ok() else {
+            return false;
+        };
+        return cold.get_line(cold_idx).is_some_and(|l| l.wrapped);
+    }
+    if line >= bounds.rows as i32 {
+        return false;
+    }
+    term.grid()[Line(line)]
+        .last()
+        .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
+}
+
+fn line_col_chars(
+    term: &Term<TabEventProxy>,
+    cold: &mut ColdScrollback,
+    line: i32,
+    bounds: SelectionBounds,
+) -> (Vec<Option<char>>, bool) {
+    let cols = bounds.cols;
+    if line < -(bounds.hot_lines as i32) {
+        let mut cells = Vec::with_capacity(cols);
+        let Some(cold_idx) = usize::try_from(line + bounds.total_history as i32).ok() else {
+            cells.resize(cols, Some(' '));
+            return (cells, false);
+        };
+        let Some(stored) = cold.get_line(cold_idx) else {
+            cells.resize(cols, Some(' '));
+            return (cells, false);
+        };
+        let wrapped = stored.wrapped;
+        for ch in stored.text.chars() {
+            if UnicodeWidthChar::width(ch) == Some(0) {
+                continue;
+            }
+            let w = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+            if cells.len() >= cols {
+                break;
+            }
+            cells.push(Some(ch));
+            for _ in 1..w {
+                if cells.len() >= cols {
+                    break;
+                }
+                cells.push(None);
+            }
+        }
+        if cells.len() < cols {
+            cells.resize(cols, Some(' '));
+        }
+        return (cells, wrapped);
+    }
+
+    if line >= bounds.rows as i32 {
+        return (vec![Some(' '); cols], false);
+    }
+    let row = &term.grid()[Line(line)];
+    let wrapped = row
+        .last()
+        .is_some_and(|c| c.flags.contains(Flags::WRAPLINE));
+    let mut cells = Vec::with_capacity(cols);
+    for c_idx in 0..cols.min(row.len()) {
+        let cell = &row[Column(c_idx)];
+        if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            cells.push(None);
+        } else {
+            cells.push(Some(cell.c));
+        }
+    }
+    if cells.len() < cols {
+        cells.resize(cols, Some(' '));
+    }
+    (cells, wrapped)
+}
+
+fn semantic_expand_left(
+    term: &Term<TabEventProxy>,
+    cold: &mut ColdScrollback,
+    bounds: SelectionBounds,
+    mut line: i32,
+    mut col: usize,
+) -> (i32, usize) {
+    let escape_chars = term.semantic_escape_chars();
+    let last_col = bounds.cols.saturating_sub(1);
+    let (mut row_chars, _) = line_col_chars(term, cold, line, bounds);
+    let mut steps = 0usize;
+
+    loop {
+        while col > 0 {
+            let prev_col = col - 1;
+            if let Some(ch) = row_chars.get(prev_col).copied().flatten()
+                && escape_chars.contains(ch)
+            {
+                if row_chars.get(col) == Some(&None) && col + 1 < bounds.cols {
+                    col += 1;
+                }
+                return (line, col);
+            }
+            col = prev_col;
+        }
+
+        if line <= bounds.topmost_line || steps >= MAX_SELECTION_WRAP_WALK {
+            return (line, 0);
+        }
+        let prev_line = line - 1;
+        let (prev_chars, prev_wrapped) = line_col_chars(term, cold, prev_line, bounds);
+        if !prev_wrapped {
+            return (line, 0);
+        }
+        if let Some(ch) = prev_chars.get(last_col).copied().flatten()
+            && escape_chars.contains(ch)
+        {
+            return (line, 0);
+        }
+        line = prev_line;
+        col = last_col;
+        row_chars = prev_chars;
+        steps += 1;
+    }
+}
+
+fn semantic_expand_right(
+    term: &Term<TabEventProxy>,
+    cold: &mut ColdScrollback,
+    bounds: SelectionBounds,
+    mut line: i32,
+    mut col: usize,
+) -> (i32, usize) {
+    let escape_chars = term.semantic_escape_chars();
+    let last_col = bounds.cols.saturating_sub(1);
+    let (mut row_chars, mut row_wrapped) = line_col_chars(term, cold, line, bounds);
+    let mut steps = 0usize;
+
+    loop {
+        while col < last_col {
+            let next_col = col + 1;
+            if let Some(ch) = row_chars.get(next_col).copied().flatten()
+                && escape_chars.contains(ch)
+            {
+                return (line, col);
+            }
+            col = next_col;
+        }
+
+        if !row_wrapped || line >= bounds.bottommost_line || steps >= MAX_SELECTION_WRAP_WALK {
+            return (line, last_col);
+        }
+        let next_line = line + 1;
+        let (next_chars, next_wrapped) = line_col_chars(term, cold, next_line, bounds);
+        if let Some(ch) = next_chars.first().copied().flatten()
+            && escape_chars.contains(ch)
+        {
+            return (line, last_col);
+        }
+        line = next_line;
+        col = 0;
+        row_chars = next_chars;
+        row_wrapped = next_wrapped;
+        steps += 1;
+    }
+}
+
+fn resolve_selection(state: &mut SharedTerminal) -> Option<ResolvedSelection> {
+    let sel = state.selection?;
+    if is_selection_empty(&sel) {
+        return None;
+    }
+    let bounds = selection_bounds(state)?;
+    let last_col = bounds.cols - 1;
+
+    let mut start = sel.start;
+    let mut end = sel.end;
+    if (start.line, start.col) > (end.line, end.col) {
+        std::mem::swap(&mut start, &mut end);
+    }
+
+    if end.line < bounds.topmost_line || start.line > bounds.bottommost_line {
+        return None;
+    }
+
+    if start.line < bounds.topmost_line {
+        start.line = bounds.topmost_line;
+        if sel.ty != SelectionType::Block {
+            start.col = 0;
+            start.side = Side::Left;
+        }
+    }
+    if end.line > bounds.bottommost_line {
+        end.line = bounds.bottommost_line;
+        if sel.ty != SelectionType::Block {
+            end.col = last_col;
+            end.side = Side::Right;
+        }
+    }
+    start.col = start.col.min(last_col);
+    end.col = end.col.min(last_col);
+
+    match sel.ty {
+        SelectionType::Simple => {
+            if end.side == Side::Left && (start.line, start.col) != (end.line, end.col) {
+                if end.col == 0 {
+                    end.col = last_col;
+                    end.line -= 1;
+                } else {
+                    end.col -= 1;
+                }
+            }
+            if start.side == Side::Right && (start.line, start.col) != (end.line, end.col) {
+                start.col += 1;
+                if start.col >= bounds.cols {
+                    start.col = 0;
+                    start.line += 1;
+                }
+            }
+            if (start.line, start.col) > (end.line, end.col)
+                || end.line < bounds.topmost_line
+                || start.line > bounds.bottommost_line
+            {
+                return None;
+            }
+            Some(ResolvedSelection {
+                start_line: start.line,
+                start_col: start.col,
+                end_line: end.line,
+                end_col: end.col,
+                is_block: false,
+                ty: sel.ty,
+            })
+        }
+        SelectionType::Block => {
+            if start.col > end.col {
+                std::mem::swap(&mut start.side, &mut end.side);
+                std::mem::swap(&mut start.col, &mut end.col);
+            } else if start.col == end.col && start.side == Side::Right && end.side == Side::Left {
+                std::mem::swap(&mut start.side, &mut end.side);
+            }
+            if end.side == Side::Left && (start.line, start.col) != (end.line, end.col) {
+                if end.col == 0 {
+                    return None;
+                }
+                end.col -= 1;
+            }
+            if start.side == Side::Right && (start.line, start.col) != (end.line, end.col) {
+                start.col += 1;
+            }
+            if start.col > end.col || start.col > last_col {
+                return None;
+            }
+            Some(ResolvedSelection {
+                start_line: start.line,
+                start_col: start.col,
+                end_line: end.line,
+                end_col: end.col.min(last_col),
+                is_block: true,
+                ty: sel.ty,
+            })
+        }
+        SelectionType::Lines => {
+            let mut start_line = start.line;
+            let mut steps = 0usize;
+            while start_line > bounds.topmost_line && steps < MAX_SELECTION_WRAP_WALK {
+                if !line_is_wrapped(&state.term, &mut state.cold, start_line - 1, bounds) {
+                    break;
+                }
+                start_line -= 1;
+                steps += 1;
+            }
+
+            let mut end_line = end.line;
+            steps = 0;
+            while end_line < bounds.bottommost_line && steps < MAX_SELECTION_WRAP_WALK {
+                if !line_is_wrapped(&state.term, &mut state.cold, end_line, bounds) {
+                    break;
+                }
+                end_line += 1;
+                steps += 1;
+            }
+
+            Some(ResolvedSelection {
+                start_line,
+                start_col: 0,
+                end_line,
+                end_col: last_col,
+                is_block: false,
+                ty: sel.ty,
+            })
+        }
+        SelectionType::Semantic => {
+            if start.line == end.line
+                && start.col == end.col
+                && start.line >= -(bounds.hot_lines as i32)
+                && let Some(matching) = state
+                    .term
+                    .bracket_search(Point::new(Line(start.line), Column(start.col)))
+            {
+                let match_line = matching.line.0;
+                let match_col = matching.column.0.min(last_col);
+                let (s_line, s_col, e_line, e_col) =
+                    if (match_line, match_col) < (start.line, start.col) {
+                        (match_line, match_col, start.line, start.col)
+                    } else {
+                        (start.line, start.col, match_line, match_col)
+                    };
+                return Some(ResolvedSelection {
+                    start_line: s_line,
+                    start_col: s_col,
+                    end_line: e_line,
+                    end_col: e_col,
+                    is_block: false,
+                    ty: sel.ty,
+                });
+            }
+
+            let (start_line, start_col) =
+                semantic_expand_left(&state.term, &mut state.cold, bounds, start.line, start.col);
+            let (end_line, end_col) =
+                semantic_expand_right(&state.term, &mut state.cold, bounds, end.line, end.col);
+
+            Some(ResolvedSelection {
+                start_line,
+                start_col,
+                end_line,
+                end_col,
+                is_block: false,
+                ty: sel.ty,
+            })
+        }
+    }
 }
 
 fn compute_selection_ranges(
-    term: &Term<TabEventProxy>,
+    state: &mut SharedTerminal,
     cols: usize,
     rows: usize,
     scroll_offset: usize,
 ) -> Vec<Option<(usize, usize)>> {
     let mut ranges = vec![None; rows];
-    let Some(sel) = term.selection.as_ref().and_then(|s| s.to_range(term)) else {
+    let Some(sel) = resolve_selection(state) else {
         return ranges;
     };
     let last_col = cols.saturating_sub(1);
 
     for (row_idx, slot) in ranges.iter_mut().enumerate() {
-        let line = viewport_to_point(scroll_offset, Point::new(row_idx, Column(0))).line;
-        if line < sel.start.line || line > sel.end.line {
+        let line = row_idx as i32 - scroll_offset as i32;
+        if line < sel.start_line || line > sel.end_line {
             continue;
         }
 
         let (start_col, end_col) = if sel.is_block {
-            (
-                sel.start.column.0.min(last_col),
-                sel.end.column.0.min(last_col),
-            )
+            (sel.start_col.min(last_col), sel.end_col.min(last_col))
         } else {
-            let start = if line == sel.start.line {
-                sel.start.column.0
+            let start = if line == sel.start_line {
+                sel.start_col
             } else {
                 0
             };
-            let end = if line == sel.end.line {
-                sel.end.column.0
+            let end = if line == sel.end_line {
+                sel.end_col
             } else {
                 last_col
             };
@@ -3158,6 +3610,122 @@ fn compute_selection_ranges(
     }
 
     ranges
+}
+
+fn slice_stored_line(
+    line: &StoredLine,
+    start_col: usize,
+    end_col: usize,
+    cols: usize,
+    include_newline: bool,
+) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    let mut last_included = false;
+
+    for ch in line.text.chars() {
+        if UnicodeWidthChar::width(ch) == Some(0) {
+            if last_included {
+                out.push(ch);
+            }
+            continue;
+        }
+        let w = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+        if col > end_col || col >= cols {
+            break;
+        }
+        last_included = col + w > start_col && col <= end_col;
+        if last_included {
+            out.push(ch);
+        }
+        col = col.saturating_add(w);
+    }
+
+    if include_newline && end_col >= cols.saturating_sub(1) && !line.wrapped {
+        out.push('\n');
+    }
+    out
+}
+
+fn selection_text_shared(state: &mut SharedTerminal) -> Option<String> {
+    let sel = resolve_selection(state)?;
+    let bounds = selection_bounds(state)?;
+    let last_col = bounds.cols - 1;
+    let hot_start_line = -(bounds.hot_lines as i32);
+
+    if sel.is_block {
+        let mut res = String::new();
+        for line in sel.start_line..=sel.end_line {
+            let line_text = if line < hot_start_line {
+                let Some(cold_idx) = usize::try_from(line + bounds.total_history as i32).ok()
+                else {
+                    continue;
+                };
+                state.cold.get_line(cold_idx).map_or_else(String::new, |l| {
+                    slice_stored_line(l, sel.start_col, sel.end_col, bounds.cols, false)
+                })
+            } else {
+                state.term.bounds_to_string(
+                    Point::new(Line(line), Column(sel.start_col)),
+                    Point::new(Line(line), Column(sel.end_col)),
+                )
+            };
+            res.push_str(line_text.trim_end());
+            if line < sel.end_line {
+                res.push('\n');
+            }
+        }
+        return Some(res);
+    }
+
+    let mut res = String::new();
+    let cold_end = sel.end_line.min(hot_start_line - 1);
+    if sel.start_line <= cold_end {
+        for line in sel.start_line..=cold_end {
+            let sc = if line == sel.start_line {
+                sel.start_col
+            } else {
+                0
+            };
+            let ec = if line == sel.end_line {
+                sel.end_col
+            } else {
+                last_col
+            };
+            if let Ok(cold_idx) = usize::try_from(line + bounds.total_history as i32)
+                && let Some(stored) = state.cold.get_line(cold_idx)
+            {
+                res.push_str(&slice_stored_line(stored, sc, ec, bounds.cols, true));
+            } else if ec >= last_col {
+                res.push('\n');
+            }
+        }
+    }
+
+    let has_hot = sel.end_line >= hot_start_line;
+    if has_hot {
+        let hot_first = sel.start_line.max(hot_start_line);
+        let hot_start_col = if hot_first == sel.start_line {
+            sel.start_col
+        } else {
+            0
+        };
+        let hot_text = state.term.bounds_to_string(
+            Point::new(Line(hot_first), Column(hot_start_col)),
+            Point::new(Line(sel.end_line), Column(sel.end_col)),
+        );
+        res.push_str(&hot_text);
+    }
+
+    if sel.ty == SelectionType::Lines {
+        if !res.ends_with('\n') {
+            res.push('\n');
+        }
+    } else if !has_hot && let Some(stripped) = res.strip_suffix('\n') {
+        res.truncate(stripped.len());
+    }
+
+    Some(res)
 }
 
 const MAX_OSC_BYTES: usize = 512;
@@ -3677,9 +4245,16 @@ fn drain_pty_read(
                     let mut state = shared.lock();
                     state.generation = state.generation.wrapping_add(1);
                     let prev_hist = state.term.grid().history_size();
+                    let prev_alt = state.term.mode().contains(TermMode::ALT_SCREEN);
                     parser.advance(&mut state.term, chunk);
+                    let new_alt = state.term.mode().contains(TermMode::ALT_SCREEN);
                     let new_hist = state.term.grid().history_size();
                     let added_hist = new_hist.saturating_sub(prev_hist);
+                    if prev_alt != new_alt || (!new_alt && new_hist < prev_hist) {
+                        state.selection = None;
+                    } else if !new_alt && added_hist > 0 {
+                        shift_selection(&mut state.selection, -(added_hist as i32));
+                    }
 
                     harvest_cold_scrollback(&mut state, hot_limit);
 
@@ -3906,6 +4481,7 @@ mod tests {
             cold,
             scroll_offset: 0,
             last_scroll_up_at: None,
+            selection: None,
             generation: 0,
             mouse_stuck: MouseStuckDetector::default(),
         };
@@ -4062,8 +4638,7 @@ mod tests {
         assert!(!cleaned.contains_key("GITHUB_TOKEN"));
     }
 
-    #[test]
-    fn selection_ranges_cover_multiline_and_block() {
+    fn make_test_shared(cols: usize, rows: usize, scrolling_history: usize) -> SharedTerminal {
         let (pty_tx, _pty_rx) = mpsc::channel();
         let poller = Arc::new(Poller::new().expect("poller"));
         let proxy = TabEventProxy {
@@ -4078,37 +4653,258 @@ mod tests {
             on_notify: Arc::new(|_| {}),
             color_scheme: Arc::new(AtomicU8::new(ColorScheme::default().to_u8())),
         };
-        let mut term = Term::new(
-            alacritty_terminal::term::Config::default(),
-            &TabDimensions::new(10, 4),
+        let term = Term::new(
+            alacritty_terminal::term::Config {
+                scrolling_history,
+                ..Default::default()
+            },
+            &TabDimensions::new(cols, rows),
             proxy,
         );
-        let mut sel = Selection::new(
-            SelectionType::Simple,
-            Point::new(Line(1), Column(2)),
-            Side::Left,
-        );
-        sel.update(Point::new(Line(3), Column(5)), Side::Right);
-        sel.include_all();
-        term.selection = Some(sel);
+        let cold = ColdScrollback::new().expect("cold");
+        SharedTerminal {
+            term,
+            cold,
+            scroll_offset: 0,
+            last_scroll_up_at: None,
+            selection: None,
+            generation: 0,
+            mouse_stuck: MouseStuckDetector::default(),
+        }
+    }
 
-        let ranges = compute_selection_ranges(&term, 10, 4, 0);
+    #[test]
+    fn selection_ranges_cover_multiline_and_block() {
+        let mut state = make_test_shared(10, 4, 100);
+        let start = viewport_anchor(&mut state, 2, 1, Side::Left);
+        let end = viewport_anchor(&mut state, 5, 3, Side::Right);
+        state.selection = Some(TerminalSelection {
+            ty: SelectionType::Simple,
+            start,
+            end,
+        });
+
+        let ranges = compute_selection_ranges(&mut state, 10, 4, 0);
         assert_eq!(ranges, vec![None, Some((2, 9)), Some((0, 9)), Some((0, 5))]);
 
-        let mut block = Selection::new(
-            SelectionType::Block,
-            Point::new(Line(0), Column(4)),
-            Side::Left,
-        );
-        block.update(Point::new(Line(2), Column(1)), Side::Right);
-        block.include_all();
-        term.selection = Some(block);
+        let b_start = viewport_anchor(&mut state, 4, 0, Side::Right);
+        let b_end = viewport_anchor(&mut state, 1, 2, Side::Left);
+        state.selection = Some(TerminalSelection {
+            ty: SelectionType::Block,
+            start: b_start,
+            end: b_end,
+        });
 
-        let block_ranges = compute_selection_ranges(&term, 10, 4, 0);
+        let block_ranges = compute_selection_ranges(&mut state, 10, 4, 0);
         assert_eq!(
             block_ranges,
             vec![Some((1, 4)), Some((1, 4)), Some((1, 4)), None]
         );
+    }
+
+    #[test]
+    fn scrolled_cold_selection_with_zero_hot_lines_highlights_and_copies_cold_text() {
+        let mut state = make_test_shared(20, 4, 100);
+        for i in 0..10 {
+            state
+                .cold
+                .push_line(StoredLine {
+                    text: format!("cold-{i}"),
+                    runs: Vec::new(),
+                    wrapped: false,
+                })
+                .expect("push cold");
+        }
+        let mut parser: Processor = Processor::new();
+        parser.advance(
+            &mut state.term,
+            b"screen-0\r\nscreen-1\r\nscreen-2\r\nscreen-3",
+        );
+        assert_eq!(state.term.grid().history_size(), 0);
+
+        state.scroll_offset = 6;
+        let start = viewport_anchor(&mut state, 0, 1, Side::Left);
+        let end = viewport_anchor(&mut state, 5, 1, Side::Right);
+        state.selection = Some(TerminalSelection {
+            ty: SelectionType::Simple,
+            start,
+            end,
+        });
+
+        let snap = build_snapshot(&mut state, "zsh".to_owned(), false);
+        assert_eq!(snap.lines.get(1).map(|l| l.text.as_str()), Some("cold-5"));
+        assert_eq!(snap.selection_ranges, vec![None, Some((0, 5)), None, None]);
+        assert_eq!(selection_text_shared(&mut state).as_deref(), Some("cold-5"));
+    }
+
+    #[test]
+    fn selection_spanning_cold_hot_seam_stitches_nonwrapped_and_wrapped_lines() {
+        let mut state = make_test_shared(10, 3, 100);
+        state
+            .cold
+            .push_line(StoredLine {
+                text: "cold-top".to_owned(),
+                runs: Vec::new(),
+                wrapped: false,
+            })
+            .expect("push cold");
+        state
+            .cold
+            .push_line(StoredLine {
+                text: "0123456789".to_owned(),
+                runs: Vec::new(),
+                wrapped: true,
+            })
+            .expect("push wrapped cold");
+
+        let mut parser: Processor = Processor::new();
+        // Line 0 in hot history ("hot-cont"), screen rows below it.
+        parser.advance(&mut state.term, b"hot-cont\r\nscr-0\r\nscr-1\r\nscr-2");
+        assert_eq!(state.term.grid().history_size(), 1);
+
+        // Scroll up to show [cold-top, 0123456789, hot-cont].
+        state.scroll_offset = 3;
+        let start = viewport_anchor(&mut state, 5, 0, Side::Left);
+        let end = viewport_anchor(&mut state, 7, 2, Side::Right);
+        state.selection = Some(TerminalSelection {
+            ty: SelectionType::Simple,
+            start,
+            end,
+        });
+
+        let snap = build_snapshot(&mut state, "zsh".to_owned(), false);
+        assert_eq!(
+            snap.selection_ranges,
+            vec![Some((5, 9)), Some((0, 9)), Some((0, 7))]
+        );
+        assert_eq!(
+            selection_text_shared(&mut state).as_deref(),
+            Some("top\n0123456789hot-cont")
+        );
+    }
+
+    #[test]
+    fn semantic_lines_and_block_selection_work_in_cold_scrollback() {
+        let mut state = make_test_shared(10, 4, 100);
+        for (text, wrapped) in [
+            ("hi foo-bar", false),
+            ("wrap-one  ", true),
+            ("wrap-two", false),
+            ("ab12cd", false),
+            ("xy34zw", false),
+        ] {
+            state
+                .cold
+                .push_line(StoredLine {
+                    text: text.to_owned(),
+                    runs: Vec::new(),
+                    wrapped,
+                })
+                .expect("push cold");
+        }
+        state.scroll_offset = 5;
+
+        // Semantic double-click on "foo-bar" on row 0 (cold line 0).
+        let sem = viewport_anchor(&mut state, 4, 0, Side::Left);
+        state.selection = Some(TerminalSelection {
+            ty: SelectionType::Semantic,
+            start: sem,
+            end: sem,
+        });
+        let sem_snap = build_snapshot(&mut state, "zsh".to_owned(), false);
+        assert_eq!(
+            sem_snap.selection_ranges,
+            vec![Some((3, 9)), None, None, None]
+        );
+        assert_eq!(
+            selection_text_shared(&mut state).as_deref(),
+            Some("foo-bar")
+        );
+
+        // Triple-click Lines on wrapped cold line (row 1) expands to row 2.
+        let line_anchor = viewport_anchor(&mut state, 2, 1, Side::Left);
+        state.selection = Some(TerminalSelection {
+            ty: SelectionType::Lines,
+            start: line_anchor,
+            end: line_anchor,
+        });
+        let line_snap = build_snapshot(&mut state, "zsh".to_owned(), false);
+        assert_eq!(
+            line_snap.selection_ranges,
+            vec![None, Some((0, 9)), Some((0, 9)), None]
+        );
+        assert_eq!(
+            selection_text_shared(&mut state).as_deref(),
+            Some("wrap-one  wrap-two\n")
+        );
+
+        // Block selection across cold lines 3..=4 (rows 3 and below).
+        state.scroll_offset = 2;
+        let b_start = viewport_anchor(&mut state, 2, 0, Side::Left);
+        let b_end = viewport_anchor(&mut state, 3, 1, Side::Right);
+        state.selection = Some(TerminalSelection {
+            ty: SelectionType::Block,
+            start: b_start,
+            end: b_end,
+        });
+        let block_snap = build_snapshot(&mut state, "zsh".to_owned(), false);
+        assert_eq!(
+            block_snap.selection_ranges,
+            vec![Some((2, 3)), Some((2, 3)), None, None]
+        );
+        assert_eq!(selection_text_shared(&mut state).as_deref(), Some("12\n34"));
+    }
+
+    #[test]
+    fn selection_stays_pinned_on_pty_output_and_cold_harvest() {
+        let hot_limit = 3;
+        let mut state = make_test_shared(20, 3, hot_limit + HARVEST_HEADROOM);
+        let mut parser: Processor = Processor::new();
+
+        for i in 0..20 {
+            let line = format!("row-{i:03}\r\n");
+            parser.advance(&mut state.term, line.as_bytes());
+        }
+        state.scroll_offset = 10;
+        state.last_scroll_up_at = Some(Instant::now());
+
+        let start = viewport_anchor(&mut state, 0, 1, Side::Left);
+        let end = viewport_anchor(&mut state, 6, 1, Side::Right);
+        state.selection = Some(TerminalSelection {
+            ty: SelectionType::Simple,
+            start,
+            end,
+        });
+
+        let before_snap = build_snapshot(&mut state, "zsh".to_owned(), false);
+        let before_text = selection_text_shared(&mut state).expect("selected before output");
+        assert_eq!(
+            before_snap.lines.get(1).map(|l| l.text.as_str()),
+            Some(before_text.as_str())
+        );
+
+        // Emit enough lines to force harvest_cold_scrollback while scrolled up.
+        let prev_hist = state.term.grid().history_size();
+        for i in 20..(20 + CHUNK_SIZE + 5) {
+            let line = format!("row-{i:03}\r\n");
+            parser.advance(&mut state.term, line.as_bytes());
+        }
+        let added_hist = state.term.grid().history_size().saturating_sub(prev_hist);
+        shift_selection(&mut state.selection, -(added_hist as i32));
+        harvest_cold_scrollback(&mut state, hot_limit);
+        let total_hist = state.cold.total_lines() + state.term.grid().history_size();
+        state.scroll_offset = update_scroll_offset_on_output(
+            state.scroll_offset,
+            added_hist,
+            total_hist,
+            false,
+            Some(Duration::from_millis(10)),
+        );
+
+        assert!(state.cold.total_lines() >= CHUNK_SIZE);
+        let after_snap = build_snapshot(&mut state, "zsh".to_owned(), false);
+        assert_eq!(after_snap.selection_ranges, before_snap.selection_ranges);
+        assert_eq!(selection_text_shared(&mut state), Some(before_text));
     }
 
     #[test]
@@ -4234,6 +5030,7 @@ mod tests {
             cold,
             scroll_offset: 0,
             last_scroll_up_at: None,
+            selection: None,
             generation: 9,
             mouse_stuck: MouseStuckDetector::default(),
         };
@@ -4352,6 +5149,7 @@ mod tests {
             cold,
             scroll_offset: 0,
             last_scroll_up_at: None,
+            selection: None,
             generation: 0,
             mouse_stuck: MouseStuckDetector::default(),
         };
@@ -4932,6 +5730,7 @@ mod tests {
             cold,
             scroll_offset: 0,
             last_scroll_up_at: None,
+            selection: None,
             generation: 0,
             mouse_stuck: MouseStuckDetector::default(),
         };

@@ -31,7 +31,7 @@ impl QuakeApp {
         let [px, py] = self.cursor_px;
         let in_terminal = py < layout.term_h;
         let hovered = layout.hit_pane(px);
-        let (col, row, _) = px_to_pane_cell(&hovered, cell_w, cell_h, px, py);
+        let (col, row, cell_side) = px_to_pane_cell(&hovered, cell_w, cell_h, px, py);
         let Some(tab) = self.tabs.active_pane_mut(hovered.side) else {
             return;
         };
@@ -77,6 +77,10 @@ impl QuakeApp {
             ));
         } else {
             tab.scroll_lines(lines);
+            if self.dragging_selection && self.selection_pane == Some(hovered.side) {
+                self.selection_dragged = true;
+                tab.update_selection(col, row, cell_side);
+            }
             self.update_hovered_link();
             self.request_redraw();
         }
@@ -161,7 +165,7 @@ impl QuakeApp {
             let sel_side = self.selection_pane.unwrap_or(PaneSide::Left);
             let pane = layout.pane_rect_for(sel_side);
             let (col, row, side) = px_to_pane_cell(&pane, cell_w, cell_h, x, y);
-            if self.selection_anchor != Some((col, row, side))
+            if (self.selection_dragged || self.selection_anchor != Some((col, row, side)))
                 && let Some(tab) = self.tabs.active_pane_mut(sel_side)
             {
                 self.selection_dragged = true;
