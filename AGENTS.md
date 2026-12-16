@@ -45,6 +45,7 @@ Core invariants:
 | `src/config.rs`               | TOML config (`~/.config/bliq/config.toml`) and `/etc/shells` lookup         |
 | `src/ipc.rs`                  | Unix domain socket IPC server and client                                    |
 | `scripts/check.sh`            | Verification gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`) |
+| `scripts/prune-target.sh`     | Prunes superseded `target/` artifacts while keeping active caches warm      |
 | `scripts/bundle-app.sh`       | Builds signed `bliq.app` bundle + `.icns` icon and optional `/Applications` |
 | `scripts/create-dev-cert.sh`  | One-time self-signed code signing certificate for release bottles           |
 | `packaging/homebrew/bliq.rb`  | Source-build Homebrew formula (`bliq.app`, `bin/bliq`, `brew services`)     |
@@ -122,3 +123,5 @@ Follow Ponytail minimalism and `storytold/artcraft` discipline:
      `gh workflow run release.yml --repo PixCZ/bliq -f tag=vX.Y.Z`.
   6. The SBOM and the bottle get GitHub build provenance attestations; verify a downloaded file
      with `gh attestation verify <file> -R PixCZ/bliq`.
+  7. Run `./scripts/prune-target.sh` after pushing the release to remove superseded build
+     artifacts while keeping the active debug and release caches warm.
