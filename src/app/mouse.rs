@@ -8,7 +8,7 @@ use winit::window::CursorIcon;
 
 use crate::keymap::{self, MouseButton, MouseEventKind};
 #[cfg(target_os = "macos")]
-use crate::macos;
+use crate::platform;
 use crate::terminal::{PaneSide, PointerShape};
 
 use super::QuakeApp;
@@ -229,13 +229,13 @@ impl QuakeApp {
             ctx.split.set_enabled(!is_split);
             ctx.close
                 .set_text(if is_split { "Close Pane" } else { "Close Tab" });
-            ctx.window_mode.set_text(if macos::is_windowed() {
+            ctx.window_mode.set_text(if platform::is_windowed() {
                 "Show as Drop-Down"
             } else {
                 "Show as Window"
             });
             self.in_context_menu = true;
-            macos::show_context_menu(&ctx.menu);
+            platform::show_context_menu(&ctx.menu);
             self.in_context_menu = false;
         }
     }
@@ -304,7 +304,7 @@ impl QuakeApp {
                 && let Some(link) = tab.link_at(col, row)
             {
                 #[cfg(target_os = "macos")]
-                macos::open_url(&link.uri);
+                platform::open_url(&link.uri);
                 #[cfg(not(target_os = "macos"))]
                 let _ = link;
                 return;

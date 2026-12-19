@@ -14,7 +14,7 @@ use crate::config::{ColorScheme, Config, KeymapProfile};
 use crate::gpu::GpuState;
 use crate::ipc::{self, IpcCommand};
 #[cfg(target_os = "macos")]
-use crate::macos;
+use crate::platform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
@@ -90,7 +90,7 @@ impl SettingsWindow {
             .map_err(|e| format!("failed to create settings window: {e}"))?;
 
         #[cfg(target_os = "macos")]
-        macos::configure_settings_window(&*window);
+        platform::configure_settings_window(&*window);
 
         let size = window.inner_size();
         let width = size.width.max(1);
@@ -140,13 +140,13 @@ impl SettingsWindow {
         let exe_path =
             stable_exe_path(std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bliq")));
         #[cfg(target_os = "macos")]
-        let monospace_fonts = macos::available_monospace_fonts();
+        let monospace_fonts = platform::available_monospace_fonts();
         #[cfg(not(target_os = "macos"))]
         let monospace_fonts = vec!["Monaco".to_owned()];
         #[cfg(target_os = "macos")]
         let (quick_action_installed, quick_action_shortcut) = (
-            macos::quick_action_installed(),
-            macos::quick_action_shortcut(),
+            platform::quick_action_installed(),
+            platform::quick_action_shortcut(),
         );
         #[cfg(not(target_os = "macos"))]
         let (quick_action_installed, quick_action_shortcut) = (false, None);
@@ -187,14 +187,14 @@ impl SettingsWindow {
 
     pub fn set_floating(&self, floating: bool) {
         #[cfg(target_os = "macos")]
-        macos::set_auxiliary_window_floating(&*self.window, floating);
+        platform::set_auxiliary_window_floating(&*self.window, floating);
         #[cfg(not(target_os = "macos"))]
         let _ = floating;
     }
 
     pub fn focus(&self) {
         #[cfg(target_os = "macos")]
-        macos::focus_auxiliary_window(&*self.window);
+        platform::focus_auxiliary_window(&*self.window);
         self.window.focus_window();
         self.window.request_redraw();
     }
@@ -211,8 +211,8 @@ impl SettingsWindow {
     fn refresh_quick_action_status(&mut self) {
         #[cfg(target_os = "macos")]
         {
-            self.quick_action_installed = macos::quick_action_installed();
-            self.quick_action_shortcut = macos::quick_action_shortcut();
+            self.quick_action_installed = platform::quick_action_installed();
+            self.quick_action_shortcut = platform::quick_action_shortcut();
         }
         self.window.request_redraw();
     }
@@ -933,7 +933,7 @@ impl SettingsWindow {
             };
             #[cfg(target_os = "macos")]
             if ui.button(btn_label).clicked() {
-                match macos::install_quick_action(&self.exe_path) {
+                match platform::install_quick_action(&self.exe_path) {
                     Ok(path) => {
                         self.status = Some(format!("Installed: {}", path.display()));
                         self.refresh_quick_action_status();

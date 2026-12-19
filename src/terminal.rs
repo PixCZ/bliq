@@ -732,8 +732,8 @@ impl EventListener for TabEventProxy {
             }
             TermEvent::ClipboardStore(_, text) => {
                 #[cfg(target_os = "macos")]
-                crate::macos::dispatch_main(move || {
-                    crate::macos::clipboard_set(&text);
+                crate::platform::dispatch_main(move || {
+                    crate::platform::clipboard_set(&text);
                 });
                 #[cfg(not(target_os = "macos"))]
                 let _ = text;
@@ -1006,6 +1006,7 @@ pub struct TerminalTab {
     pty_tx: Sender<PtyCmd>,
     poller: Arc<Poller>,
     title: Arc<FairMutex<String>>,
+    #[cfg(target_os = "macos")]
     child_pid: u32,
     #[cfg(target_os = "macos")]
     master_fd: i32,
@@ -1128,7 +1129,7 @@ impl TerminalTab {
         #[cfg(not(unix))]
         let (shell, env) = (
             tty::Shell::new(shell_program, shell_args),
-            clean_env.into_iter().collect(),
+            clean_env.into_iter().collect::<HashMap<_, _>>(),
         );
 
         let tty_opts = tty::Options {
@@ -1136,6 +1137,9 @@ impl TerminalTab {
             working_directory,
             drain_on_exit: true,
             env,
+            // Standard C runtime quoting, so arguments with spaces reach the shell intact.
+            #[cfg(windows)]
+            escape_args: true,
         };
 
         let window_size = WindowSize {
@@ -1145,6 +1149,7 @@ impl TerminalTab {
             cell_height: cell_h,
         };
         let pty = tty::new(&tty_opts, window_size, id)?;
+        #[cfg(target_os = "macos")]
         let child_pid = pty.child().id();
         #[cfg(target_os = "macos")]
         let master_fd = pty.file().as_raw_fd();
@@ -1260,6 +1265,7 @@ impl TerminalTab {
             pty_tx,
             poller,
             title,
+            #[cfg(target_os = "macos")]
             child_pid,
             #[cfg(target_os = "macos")]
             master_fd,
@@ -1493,7 +1499,7 @@ impl TerminalTab {
         #[cfg(target_os = "macos")]
         {
             (!self.exited())
-                .then(|| crate::macos::process_cwd(self.child_pid))
+                .then(|| crate::platform::process_cwd(self.child_pid))
                 .flatten()
         }
         #[cfg(not(target_os = "macos"))]
@@ -1506,7 +1512,7 @@ impl TerminalTab {
         #[cfg(target_os = "macos")]
         {
             (!self.exited())
-                .then(|| crate::macos::foreground_process_name(self.master_fd, self.child_pid))
+                .then(|| crate::platform::foreground_process_name(self.master_fd, self.child_pid))
                 .flatten()
         }
         #[cfg(not(target_os = "macos"))]
@@ -1544,18 +1550,19 @@ impl TerminalTab {
     /// Captures a render-ready snapshot of the visible viewport without retaining the terminal lock.
     pub fn snapshot(&mut self) -> TerminalSnapshot {
         let mut state = self.shared.lock();
-        let mut snap = build_snapshot(
+        let snap = build_snapshot(
             &mut state,
             self.title.lock().clone(),
             self.exited.load(Ordering::Acquire),
         );
         drop(state);
         #[cfg(target_os = "macos")]
-        {
-            snap.password_input = !snap.exited
+        let snap = TerminalSnapshot {
+            password_input: !snap.exited
                 && !snap.mode.contains(TermMode::ALT_SCREEN)
-                && crate::macos::is_password_input_mode(self.master_fd);
-        }
+                && crate::platform::is_password_input_mode(self.master_fd),
+            ..snap
+        };
         snap
     }
 
@@ -1566,8 +1573,8 @@ impl TerminalTab {
         #[cfg(target_os = "macos")]
         let (cwd, ssh_command) = if !self.exited() {
             (
-                crate::macos::process_cwd(self.child_pid),
-                crate::macos::foreground_ssh_command(self.master_fd, self.child_pid),
+                crate::platform::process_cwd(self.child_pid),
+                crate::platform::foreground_ssh_command(self.master_fd, self.child_pid),
             )
         } else {
             (None, None)

@@ -243,7 +243,7 @@ impl QuakeApp {
                     if !mods.alt && ((mods.cmd && !mods.ctrl) || (logical_ctrl && mods.shift)) =>
                 {
                     #[cfg(target_os = "macos")]
-                    if let Some(clip) = crate::macos::clipboard_get() {
+                    if let Some(clip) = crate::platform::clipboard_get() {
                         let room = MAX_SEARCH_QUERY_CHARS
                             .saturating_sub(self.search.query.chars().count());
                         let cleaned: String = clip

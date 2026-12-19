@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -189,6 +190,29 @@ pub struct ColdScrollback {
     pending: Vec<StoredLine>,
     /// LRU-ordered cache: index 0 is least recently used, last element is most recently used.
     cache: Vec<(usize, Vec<StoredLine>)>,
+}
+
+/// Positional read that leaves no shared cursor state behind on Unix; writes always seek first,
+/// so the cursor that Windows `seek_read` moves is harmless.
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while let Some(rest) = buf.get_mut(done..).filter(|r| !r.is_empty()) {
+            match file.seek_read(rest, offset + done as u64) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => done += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
 }
 
 fn create_unlinked_temp_file() -> io::Result<File> {
@@ -536,7 +560,7 @@ impl ScrollbackSnapshot {
                         break 'collect;
                     }
                     let mut compressed = vec![0u8; meta.compressed_len as usize];
-                    file.read_exact_at(&mut compressed, meta.offset)?;
+                    read_exact_at(file, &mut compressed, meta.offset)?;
                     newest_first.push((CHUNK_SIZE, compressed));
                 }
             }
@@ -594,7 +618,7 @@ fn visit_compressed_chunk(
     visit: &mut impl FnMut(usize, &str) -> bool,
 ) -> bool {
     compressed.resize(meta.compressed_len as usize, 0);
-    if file.read_exact_at(compressed, meta.offset).is_err() || raw_chunk_len(compressed).is_err() {
+    if read_exact_at(file, compressed, meta.offset).is_err() || raw_chunk_len(compressed).is_err() {
         return true;
     }
     let Ok(raw) = lz4_flex::decompress_size_prepended(compressed) else {

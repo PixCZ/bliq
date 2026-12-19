@@ -35,8 +35,8 @@ Core invariants:
 | `src/lib.rs`                  | Crate module exports                                                        |
 | `src/app/`                    | `winit` event loop, input, mouse/URLs, search overlay, and GPU renderer     |
 | `src/gpu.rs`                  | `wgpu 30` Metal pipeline, WGSL shader, and instanced quad renderer          |
-| `src/glyphs.rs`               | Native CoreText + CoreGraphics rasterizer and 2048×2048 RGBA8 glyph atlas   |
-| `src/macos.rs`                | AppKit `NSWindow`, Quake positioning, `NSFontPanel`, Quick Action, `proc`   |
+| `src/glyphs/`                 | RGBA8 glyph atlas (`mod.rs`) and CoreText rasterizer (`coretext.rs`)        |
+| `src/platform/`               | OS integration; `macos.rs`: AppKit window, `NSFontPanel`, Quick Action      |
 | `src/settings_ui.rs`          | Lazy `egui-winit` + `egui-wgpu` Settings window and System Hotkey wizard    |
 | `src/terminal.rs`             | `TerminalTab`, PTY I/O loop, `alacritty_terminal`, and `TabManager`         |
 | `src/scrollback.rs`           | LZ4 disk-backed `ColdScrollback` with unlinked `$TMPDIR` file and LRU cache |
@@ -63,7 +63,7 @@ Follow Ponytail minimalism and `storytold/artcraft` discipline:
 - Fix bugs once at the root in shared code rather than duplicating logic or adding special cases.
 - Clean-room & honesty: never copy external licensed code incompatibly, never invent unverified
   behavior or numbers, and never report an unrun check as passing.
-- `unsafe` belongs strictly in hardware/OS FFI boundaries (`src/macos.rs`, `src/glyphs.rs`,
+- `unsafe` belongs strictly in hardware/OS FFI boundaries (`src/platform/`, `src/glyphs/`,
   `src/terminal.rs`), and every `unsafe` block must carry an accurate `// SAFETY:` comment.
 - Keep GUI render paths side-effect free: avoid spawning subprocesses or polling filesystem state
   every frame inside `SettingsWindow::render` or `QuakeApp::render_frame`.

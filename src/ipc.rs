@@ -1,16 +1,27 @@
+#[cfg(unix)]
 use std::fs;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind};
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "macos")]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::thread::{self, JoinHandle};
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 const IPC_READ_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(unix)]
 const IPC_MAX_BYTES: u64 = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,23 +76,27 @@ pub fn default_socket_path() -> PathBuf {
     std::env::temp_dir().join(format!("bliq-{user}.sock"))
 }
 
+#[cfg(unix)]
 pub fn send_command(path: &Path, cmd: IpcCommand) -> io::Result<()> {
     let mut stream = UnixStream::connect(path)?;
     writeln!(stream, "{}", cmd.as_str())?;
     stream.flush()
 }
 
+#[cfg(unix)]
 /// Returns `true` when an active daemon is accepting connections on `path`.
 pub fn is_daemon_running(path: &Path) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
+#[cfg(unix)]
 pub struct IpcListenerGuard {
     path: PathBuf,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 impl Drop for IpcListenerGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -94,6 +109,7 @@ impl Drop for IpcListenerGuard {
     }
 }
 
+#[cfg(unix)]
 pub fn spawn_listener(
     path: PathBuf,
     on_cmd: impl Fn(IpcCommand) + Send + 'static,
@@ -142,6 +158,7 @@ fn peer_matches_current_uid(stream: &UnixStream) -> bool {
     euid == unsafe { libc::geteuid() }
 }
 
+#[cfg(unix)]
 fn handle_client(stream: UnixStream, on_cmd: &impl Fn(IpcCommand)) {
     #[cfg(target_os = "macos")]
     if !peer_matches_current_uid(&stream) {
@@ -174,9 +191,43 @@ fn handle_client(stream: UnixStream, on_cmd: &impl Fn(IpcCommand)) {
     }
 }
 
+// shortcut: no IPC off Unix yet, so `bliq toggle` reports Unsupported and every launch starts a
+// new daemon; the Windows port replaces this with a named pipe.
+#[cfg(not(unix))]
+pub struct IpcListenerGuard;
+
+#[cfg(not(unix))]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        ErrorKind::Unsupported,
+        "IPC is not implemented on this platform yet",
+    )
+}
+
+#[cfg(not(unix))]
+pub fn send_command(_path: &Path, _cmd: IpcCommand) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// Returns `true` when an active daemon is accepting connections on `path`.
+#[cfg(not(unix))]
+pub fn is_daemon_running(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+pub fn spawn_listener(
+    _path: PathBuf,
+    _on_cmd: impl Fn(IpcCommand) + Send + 'static,
+) -> io::Result<IpcListenerGuard> {
+    Err(unsupported())
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::sync::mpsc;
+    #[cfg(unix)]
     use std::time::Duration;
 
     use super::*;
@@ -197,6 +248,7 @@ mod tests {
         assert_eq!(IpcCommand::parse(""), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn client_server_roundtrip() {
         let socket_path = std::env::temp_dir().join(format!(
@@ -239,6 +291,7 @@ mod tests {
         assert!(!is_daemon_running(&socket_path));
     }
 
+    #[cfg(unix)]
     #[test]
     fn stalled_or_oversized_client_does_not_block_subsequent_commands() {
         let socket_path = std::env::temp_dir().join(format!(

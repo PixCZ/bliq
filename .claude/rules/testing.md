@@ -18,8 +18,8 @@
 - Config and session TOML parsing, clamping, missing/corrupt fallback, and round-trips (`src/config.rs`, `src/session.rs`).
 - Keymap and mouse SGR/legacy encoding edge cases (`src/keymap.rs`) and hotkey spec formatting (`src/app.rs`).
 - Cold scrollback LZ4 block compression, readback stitching, and LRU eviction (`src/scrollback.rs`, `src/terminal.rs`).
-- CoreText glyph rasterization across ASCII, box/symbol glyphs, emoji, and atlas reset (`src/glyphs.rs`).
-- macOS plist/JSON/shell escaping and `defaults read pbs NSServicesStatus` parsing (`src/macos.rs`).
+- CoreText glyph rasterization across ASCII, box/symbol glyphs, emoji, and atlas reset (`src/glyphs/`).
+- macOS plist/JSON/shell escaping and `defaults read pbs NSServicesStatus` parsing (`src/platform/macos.rs`).
 - IPC round-trip and command parsing (`src/ipc.rs`), GPU struct alignment/quad layout (`src/gpu.rs`).
 - Bug fixes: include a unit test covering the regression whenever practical.
 

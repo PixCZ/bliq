@@ -26,6 +26,10 @@ toml = "1.2"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }
 
+# Features unify with the shared `wgpu` entry above; Metal stays the only backend on macOS.
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30.0", default-features = false, features = ["dx12"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 signal-hook = "0.4"

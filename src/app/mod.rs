@@ -27,7 +27,7 @@ use crate::gpu::{GpuState, QuadInstance};
 use crate::ipc::{self, IpcCommand, IpcListenerGuard};
 use crate::keymap::{self, MouseButton};
 #[cfg(target_os = "macos")]
-use crate::macos;
+use crate::platform;
 use crate::session::{PaneScrollback, SavedSession};
 use crate::settings_ui::{SettingsAction, SettingsWindow, SettingsWindowEvent};
 use crate::terminal::{
@@ -360,7 +360,7 @@ impl QuakeApp {
         window.set_ime_allowed(true);
 
         #[cfg(target_os = "macos")]
-        let _ = macos::init_from_window(&*window, self.config.height_ratio);
+        let _ = platform::init_from_window(&*window, self.config.height_ratio);
 
         let gpu = match GpuState::new(
             Arc::clone(&window),
@@ -418,16 +418,16 @@ impl QuakeApp {
         self._ipc_guard = ipc::spawn_listener(ipc::default_socket_path(), move |cmd| {
             let proxy = ipc_proxy.clone();
             #[cfg(target_os = "macos")]
-            macos::dispatch_main(move || {
+            platform::dispatch_main(move || {
                 match cmd {
                     IpcCommand::Toggle => {
-                        macos::toggle_from(macos::ToggleSource::Ipc);
+                        platform::toggle_from(platform::ToggleSource::Ipc);
                     }
                     IpcCommand::Show | IpcCommand::NewTab => {
-                        macos::show();
+                        platform::show();
                     }
                     IpcCommand::Hide => {
-                        macos::hide();
+                        platform::hide();
                     }
                     IpcCommand::Quit => {}
                 }
@@ -457,8 +457,8 @@ impl QuakeApp {
             if ev.state == HotKeyState::Pressed && u64::from(ev.id) == expected {
                 let proxy = hk_proxy.clone();
                 #[cfg(target_os = "macos")]
-                macos::dispatch_main(move || {
-                    macos::toggle_from(macos::ToggleSource::Hotkey);
+                platform::dispatch_main(move || {
+                    platform::toggle_from(platform::ToggleSource::Hotkey);
                     let _ = proxy.send_event(UserEvent::HotkeyToggle);
                 });
                 #[cfg(not(target_os = "macos"))]
@@ -475,11 +475,11 @@ impl QuakeApp {
 
         if self.start_hidden {
             #[cfg(target_os = "macos")]
-            macos::hide();
+            platform::hide();
             self.tabs.set_window_visible(false);
         } else {
             #[cfg(target_os = "macos")]
-            macos::show();
+            platform::show();
             window.request_redraw();
         }
 
@@ -490,7 +490,7 @@ impl QuakeApp {
         {
             self.detected_ctrl_cmd_swap = !self.config.ctrl_cmd_swap_prompt_dismissed
                 && self.config.keymap_profile != KeymapProfile::LinuxSwapped
-                && macos::has_ctrl_cmd_modifier_swap();
+                && platform::has_ctrl_cmd_modifier_swap();
             if !self.config.onboarding_completed && self.detected_ctrl_cmd_swap {
                 self.config
                     .apply_keymap_profile(KeymapProfile::LinuxSwapped);
@@ -507,7 +507,7 @@ impl QuakeApp {
     fn is_window_visible(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            macos::is_visible()
+            platform::is_visible()
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -527,7 +527,7 @@ impl QuakeApp {
         }
         #[cfg(target_os = "macos")]
         {
-            macos::show();
+            platform::show();
         }
         self.tabs.set_window_visible(true);
         self.request_redraw();
@@ -535,7 +535,7 @@ impl QuakeApp {
 
     fn hide_window(&mut self) {
         #[cfg(target_os = "macos")]
-        macos::hide();
+        platform::hide();
         self.on_window_hidden();
     }
 
@@ -712,7 +712,7 @@ impl QuakeApp {
         };
         if let Some(text) = tab.selection_text() {
             #[cfg(target_os = "macos")]
-            macos::clipboard_set(&text);
+            platform::clipboard_set(&text);
             tab.clear_selection();
             self.request_redraw();
         }
@@ -723,7 +723,7 @@ impl QuakeApp {
             return;
         };
         #[cfg(target_os = "macos")]
-        let count = macos::clipboard_change_count();
+        let count = platform::clipboard_change_count();
         #[cfg(not(target_os = "macos"))]
         let count = 0;
         self.primary_selection = Some((text, count));
@@ -741,7 +741,7 @@ impl QuakeApp {
 
     fn handle_paste_action(&mut self) {
         #[cfg(target_os = "macos")]
-        let Some(text) = macos::clipboard_get() else {
+        let Some(text) = platform::clipboard_get() else {
             return;
         };
         #[cfg(not(target_os = "macos"))]
@@ -752,7 +752,7 @@ impl QuakeApp {
 
     fn handle_paste_selection(&mut self) {
         #[cfg(target_os = "macos")]
-        let current_count = macos::clipboard_change_count();
+        let current_count = platform::clipboard_change_count();
         #[cfg(not(target_os = "macos"))]
         let current_count = 0;
 
@@ -761,7 +761,7 @@ impl QuakeApp {
         let text = primary.or_else(|| {
             #[cfg(target_os = "macos")]
             {
-                macos::clipboard_get()
+                platform::clipboard_get()
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -797,11 +797,11 @@ impl QuakeApp {
             ContextAction::FontReset => self.reset_font_size(),
             ContextAction::ToggleWindowMode => {
                 #[cfg(target_os = "macos")]
-                if macos::is_windowed() {
-                    macos::set_windowed(false);
-                    macos::show();
+                if platform::is_windowed() {
+                    platform::set_windowed(false);
+                    platform::show();
                 } else {
-                    macos::set_windowed(true);
+                    platform::set_windowed(true);
                 }
                 self.request_redraw();
             }
@@ -838,7 +838,7 @@ impl QuakeApp {
     fn close_settings(&mut self) {
         self.cancel_hotkey_recording();
         #[cfg(target_os = "macos")]
-        macos::close_font_panel();
+        platform::close_font_panel();
         let mut needs_save = false;
         if !self.config.onboarding_completed {
             self.config.onboarding_completed = true;
@@ -1040,7 +1040,7 @@ impl QuakeApp {
             // Mark open before AppKit call so synchronous focus-loss re-entrancy won't hide.
             self.mouse_rescue_open = true;
             let proxy = self.proxy.clone();
-            if !macos::show_mouse_rescue_sheet(move |choice| {
+            if !platform::show_mouse_rescue_sheet(move |choice| {
                 let _ = proxy.send_event(UserEvent::MouseRescueResponse { pane_id, choice });
             }) {
                 self.mouse_rescue_open = false;
@@ -1195,7 +1195,7 @@ impl QuakeApp {
                 #[cfg(target_os = "macos")]
                 {
                     let proxy = self.proxy.clone();
-                    macos::open_font_panel(
+                    platform::open_font_panel(
                         &self.config.font_family,
                         self.config.font_size,
                         move |family, size| {
@@ -1206,13 +1206,13 @@ impl QuakeApp {
             }
             SettingsAction::OpenKeyboardShortcuts => {
                 #[cfg(target_os = "macos")]
-                macos::hide();
+                platform::hide();
                 self.on_window_hidden();
                 if let Some(sw) = &self.settings_window {
                     sw.set_floating(false);
                 }
                 #[cfg(target_os = "macos")]
-                macos::open_keyboard_shortcuts_settings();
+                platform::open_keyboard_shortcuts_settings();
             }
             SettingsAction::FontChanged => {
                 if let Some(gpu) = &mut self.gpu {
@@ -1222,7 +1222,7 @@ impl QuakeApp {
             }
             SettingsAction::HeightChanged => {
                 #[cfg(target_os = "macos")]
-                macos::set_height_ratio(self.config.height_ratio);
+                platform::set_height_ratio(self.config.height_ratio);
                 self.request_redraw();
             }
             SettingsAction::TrayIconChanged => {
@@ -1239,7 +1239,7 @@ impl QuakeApp {
             SettingsAction::ClearHotkey => self.clear_hotkey(),
             SettingsAction::SaveConfig => {
                 #[cfg(target_os = "macos")]
-                macos::set_height_ratio(self.config.height_ratio);
+                platform::set_height_ratio(self.config.height_ratio);
                 self.config.onboarding_completed = true;
                 if self.detected_ctrl_cmd_swap {
                     self.config.ctrl_cmd_swap_prompt_dismissed = true;
@@ -1400,7 +1400,7 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    let unfocused = !self.is_window_visible() || !macos::is_key_window();
+                    let unfocused = !self.is_window_visible() || !platform::is_key_window();
                     let cooldown_ok = self
                         .last_notification_at
                         .is_none_or(|t| t.elapsed() >= NOTIFICATION_COOLDOWN);
@@ -1412,7 +1412,7 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
                         } else {
                             notif.body.as_str()
                         };
-                        macos::send_notification("bliq", subtitle, body);
+                        platform::send_notification("bliq", subtitle, body);
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -1452,7 +1452,7 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
         match event {
             // The close button exists only in window mode; it hides back to the drop-down.
             #[cfg(target_os = "macos")]
-            WindowEvent::CloseRequested if macos::is_windowed() => self.hide_window(),
+            WindowEvent::CloseRequested if platform::is_windowed() => self.hide_window(),
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(new_size) => {
                 if let (Some(gpu), Some(w)) = (&mut self.gpu, &self.window) {
@@ -1500,13 +1500,13 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
                 }
                 #[cfg(target_os = "macos")]
                 if self.config.hide_on_focus_loss
-                    && !macos::is_windowed()
+                    && !platform::is_windowed()
                     && !self.in_context_menu
                     && !self.mouse_rescue_open
                     && self.settings_window.is_none()
                     && self.is_window_visible()
-                    && macos::elapsed_since_show().is_some_and(|d| d > FOCUS_GRACE_PERIOD)
-                    && !macos::is_key_window()
+                    && platform::elapsed_since_show().is_some_and(|d| d > FOCUS_GRACE_PERIOD)
+                    && !platform::is_key_window()
                 {
                     self.hide_window();
                 }
@@ -1602,7 +1602,7 @@ fn create_tray_icon() -> Option<TrayIcon> {
         ])
         .ok()?;
     #[cfg(target_os = "macos")]
-    macos::set_menu_symbols(&tray_menu);
+    platform::set_menu_symbols(&tray_menu);
 
     TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
@@ -1690,28 +1690,28 @@ fn setup_menus(
     MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
         if ev.id.as_ref() == TRAY_TOGGLE_ID {
             #[cfg(target_os = "macos")]
-            macos::dispatch_main({
+            platform::dispatch_main({
                 let p = menu_proxy.clone();
                 move || {
-                    macos::toggle_from(macos::ToggleSource::Ui);
+                    platform::toggle_from(platform::ToggleSource::Ui);
                     let _ = p.send_event(UserEvent::TrayToggle);
                 }
             });
         } else if ev.id.as_ref() == TRAY_NEW_TAB_ID {
             #[cfg(target_os = "macos")]
-            macos::dispatch_main({
+            platform::dispatch_main({
                 let p = menu_proxy.clone();
                 move || {
-                    macos::show();
+                    platform::show();
                     let _ = p.send_event(UserEvent::TrayNewTab);
                 }
             });
         } else if ev.id.as_ref() == TRAY_SETTINGS_ID {
             #[cfg(target_os = "macos")]
-            macos::dispatch_main({
+            platform::dispatch_main({
                 let p = menu_proxy.clone();
                 move || {
-                    macos::show();
+                    platform::show();
                     let _ = p.send_event(UserEvent::TraySettings);
                 }
             });
