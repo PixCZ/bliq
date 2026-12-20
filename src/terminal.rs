@@ -1329,6 +1329,15 @@ impl TerminalTab {
         state.generation = state.generation.wrapping_add(1);
     }
 
+    /// `(total history lines, current scroll offset)` for scrollbar dragging.
+    pub fn scroll_metrics(&self) -> (usize, usize) {
+        let state = self.shared.lock();
+        (
+            state.cold.total_lines() + state.term.grid().history_size(),
+            state.scroll_offset,
+        )
+    }
+
     pub fn scroll_lines(&mut self, delta: i32) {
         let mut state = self.shared.lock();
         if state.term.mode().contains(TermMode::ALT_SCREEN) {
@@ -1480,9 +1489,10 @@ impl TerminalTab {
     pub fn search_scrollback_hot(
         &self,
         query: &str,
+        limit: usize,
     ) -> (SearchResults, Option<ScrollbackSnapshot>) {
         let state = self.shared.lock();
-        search_hot_shared(&state, query)
+        search_hot_shared(&state, query, limit)
     }
 
     pub fn scroll_to_global_line(&mut self, global_line: usize) {
@@ -2377,7 +2387,7 @@ fn build_snapshot(state: &mut SharedTerminal, title: String, exited: bool) -> Te
 }
 
 fn search_shared_terminal(state: &SharedTerminal, query: &str) -> SearchResults {
-    let (mut results, cold_snap) = search_hot_shared(state, query);
+    let (mut results, cold_snap) = search_hot_shared(state, query, MAX_SEARCH_MATCHES);
     if cold_snap.is_some() && !results.truncated && !query.is_empty() {
         let query_lower: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
         let mut folded = Vec::new();
@@ -2404,6 +2414,7 @@ fn search_shared_terminal(state: &SharedTerminal, query: &str) -> SearchResults 
 fn search_hot_shared(
     state: &SharedTerminal,
     query: &str,
+    limit: usize,
 ) -> (SearchResults, Option<ScrollbackSnapshot>) {
     if query.is_empty() {
         return (
@@ -2438,7 +2449,7 @@ fn search_hot_shared(
             &query_lower,
             total_history + r,
             &mut matches,
-            MAX_SEARCH_MATCHES,
+            limit,
             &mut folded,
         ) {
             truncated = true;
@@ -2456,7 +2467,7 @@ fn search_hot_shared(
                 &query_lower,
                 global_line,
                 &mut matches,
-                MAX_SEARCH_MATCHES,
+                limit,
                 &mut folded,
             ) {
                 truncated = true;
@@ -2487,6 +2498,7 @@ pub fn search_cold_snapshot(
     snapshot: &ScrollbackSnapshot,
     query: &str,
     mut results: SearchResults,
+    limit: usize,
     cancel: &AtomicU64,
     seq: u64,
 ) -> Option<SearchResults> {
@@ -2512,7 +2524,7 @@ pub fn search_cold_snapshot(
             &query_lower,
             cold_idx,
             &mut results.matches,
-            MAX_SEARCH_MATCHES,
+            limit,
             &mut folded,
         ) {
             results.truncated = true;
@@ -5064,14 +5076,36 @@ mod tests {
         assert_eq!(res.matches[2].global_line, 10);
 
         // Split hot + async cold snapshot search matches sync search identically, and obeys cancel.
-        let (hot_res, cold_snap) = search_hot_shared(&state, "NEEDLE");
+        let (hot_res, cold_snap) = search_hot_shared(&state, "NEEDLE", MAX_SEARCH_MATCHES);
         let cold_snap = cold_snap.expect("cold snapshot");
         assert_eq!(hot_res.matches.len(), 2);
         let cancel = AtomicU64::new(42);
-        assert!(search_cold_snapshot(&cold_snap, "NEEDLE", hot_res.clone(), &cancel, 41).is_none());
-        let async_res =
-            search_cold_snapshot(&cold_snap, "NEEDLE", hot_res, &cancel, 42).expect("completed");
+        assert!(
+            search_cold_snapshot(
+                &cold_snap,
+                "NEEDLE",
+                hot_res.clone(),
+                MAX_SEARCH_MATCHES,
+                &cancel,
+                41
+            )
+            .is_none()
+        );
+        let async_res = search_cold_snapshot(
+            &cold_snap,
+            "NEEDLE",
+            hot_res,
+            MAX_SEARCH_MATCHES,
+            &cancel,
+            42,
+        )
+        .expect("completed");
         assert_eq!(async_res.matches, res.matches);
+
+        // A small limit truncates; raising it (the app's "search further") finds the rest.
+        let (hot_cut, _) = search_hot_shared(&state, "NEEDLE", 1);
+        assert!(hot_cut.truncated);
+        assert_eq!(hot_cut.matches.len(), 1);
 
         // Scrolling to the deep cold match brings it into the snapshot viewport.
         scroll_shared_to_global_line(&mut state, res.matches[2].global_line);

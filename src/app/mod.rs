@@ -31,9 +31,9 @@ use crate::platform;
 use crate::session::{PaneScrollback, SavedSession};
 use crate::settings_ui::{SettingsAction, SettingsWindow, SettingsWindowEvent};
 use crate::terminal::{
-    BELL_CLEAR_DELAY, DetectedLink, MouseRescueChoice, NotifyCallback, PaneSide, SearchMatch,
-    SearchResults, SpawnGrid, TabManager, TerminalNotification, TerminalTab, WakeupCallback,
-    search_cold_snapshot,
+    BELL_CLEAR_DELAY, DetectedLink, MAX_SEARCH_MATCHES, MouseRescueChoice, NotifyCallback,
+    PaneSide, SearchMatch, SearchResults, SpawnGrid, TabManager, TerminalNotification, TerminalTab,
+    WakeupCallback, search_cold_snapshot,
 };
 
 pub use input::format_hotkey_spec;
@@ -137,6 +137,10 @@ struct SearchState {
     query: String,
     matches: Vec<SearchMatch>,
     truncated: bool,
+    /// Match cap for the current search; stepping past a truncated result raises it tenfold.
+    limit: usize,
+    /// Match to stay on while a widened search is still delivering its (async) older results.
+    keep_current: Option<usize>,
     current: usize,
     pane_side: PaneSide,
     tab_generation: u64,
@@ -151,6 +155,8 @@ impl Default for SearchState {
             query: String::new(),
             matches: Vec::new(),
             truncated: false,
+            limit: MAX_SEARCH_MATCHES,
+            keep_current: None,
             current: 0,
             pane_side: PaneSide::Left,
             tab_generation: 0,
@@ -235,6 +241,8 @@ pub struct QuakeApp {
     cursor_px: [f32; 2],
     last_grid: (u16, u16, u16, u16),
     dragging_selection: bool,
+    /// Pane and cursor offset inside the thumb while the scrollbar is being dragged.
+    scrollbar_drag: Option<(PaneSide, f32)>,
     selection_pane: Option<PaneSide>,
     selection_anchor: Option<(usize, usize, Side)>,
     selection_dragged: bool,
@@ -308,6 +316,7 @@ impl QuakeApp {
             cursor_px: [0.0, 0.0],
             last_grid: (120, 30, 8, 16),
             dragging_selection: false,
+            scrollbar_drag: None,
             selection_pane: None,
             selection_anchor: None,
             selection_dragged: false,
@@ -541,6 +550,7 @@ impl QuakeApp {
 
     fn on_window_hidden(&mut self) {
         self.scroll_accum = 0.0;
+        self.scrollbar_drag = None;
         self.hovered_link = None;
         self.ime_preedit.clear();
         self.pending_close = None;
@@ -603,6 +613,7 @@ impl QuakeApp {
         if self.tabs.prune_exited() {
             if was_split != self.tabs.is_active_split() || self.tabs.is_empty() {
                 self.dragging_selection = false;
+                self.scrollbar_drag = None;
                 self.selection_pane = None;
                 self.mouse_pressed_button = None;
                 self.mouse_pressed_pane = None;
@@ -1100,6 +1111,7 @@ impl QuakeApp {
         self.search.pane_id = None;
         self.search.matches.clear();
         self.search.truncated = false;
+        self.search.keep_current = None;
         self.request_redraw();
     }
 
@@ -1116,6 +1128,11 @@ impl QuakeApp {
             {
                 tab.scroll_to_global_line(m.global_line);
             }
+        } else if let Some(keep) = self.search.keep_current {
+            self.search.current = keep;
+            if self.search.matches.len() > keep {
+                self.search.keep_current = None;
+            }
         } else if self.search.current >= self.search.matches.len() {
             self.search.current = 0;
         }
@@ -1123,12 +1140,16 @@ impl QuakeApp {
     }
 
     pub(super) fn refresh_search(&mut self, jump_to_first: bool) {
+        if jump_to_first {
+            self.search.keep_current = None;
+            self.search.limit = MAX_SEARCH_MATCHES;
+        }
         let seq = self.search_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let side = self.tabs.active_focused_side();
         let Some((results, cold_snap)) = self
             .tabs
             .active_tab()
-            .map(|tab| tab.search_scrollback_hot(&self.search.query))
+            .map(|tab| tab.search_scrollback_hot(&self.search.query, self.search.limit))
         else {
             self.search.matches.clear();
             self.search.truncated = false;
@@ -1147,11 +1168,12 @@ impl QuakeApp {
                 generation: self.search.tab_generation,
             };
             let query = self.search.query.clone();
+            let limit = self.search.limit;
             let latest = Arc::clone(&self.search_seq);
             let proxy = self.proxy.clone();
             std::thread::spawn(move || {
                 if let Some(results) =
-                    search_cold_snapshot(&cold_snap, &query, hot_results, &latest, seq)
+                    search_cold_snapshot(&cold_snap, &query, hot_results, limit, &latest, seq)
                 {
                     let _ = proxy.send_event(UserEvent::SearchCompleted {
                         seq,
@@ -1174,6 +1196,14 @@ impl QuakeApp {
         }
         let len = self.search.matches.len();
         if len == 0 {
+            return;
+        }
+        // At the oldest found match of a capped search, "older" searches further instead of
+        // wrapping; the larger result set stays on the same match, so the next press moves on.
+        if older && self.search.truncated && self.search.current + 1 == len {
+            self.search.limit = self.search.limit.saturating_mul(10);
+            self.search.keep_current = Some(self.search.current);
+            self.refresh_search(false);
             return;
         }
         self.search.current = if older {
@@ -1490,6 +1520,7 @@ impl ApplicationHandler<UserEvent> for QuakeApp {
                 self.request_redraw();
             }
             WindowEvent::Focused(false) => {
+                self.scrollbar_drag = None;
                 let mut needs_redraw = self.hovered_link.take().is_some();
                 if !self.ime_preedit.is_empty() {
                     self.ime_preedit.clear();

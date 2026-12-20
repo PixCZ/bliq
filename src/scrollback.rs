@@ -14,8 +14,9 @@ pub const CHUNK_SIZE: usize = 256;
 /// Default maximum compressed cold scrollback bytes per pane (two 16 MiB segments).
 pub const DEFAULT_MAX_COLD_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Default maximum spilled cold scrollback lines per pane.
-pub const DEFAULT_MAX_COLD_LINES: usize = 100_000;
+/// Default line cap per pane: none, the byte cap bounds the history (compressed text fits millions
+/// of lines in it).
+pub const DEFAULT_MAX_COLD_LINES: usize = usize::MAX;
 
 /// Maximum number of decompressed chunks kept in the in-memory LRU cache.
 const CACHE_CAPACITY: usize = 4;

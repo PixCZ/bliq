@@ -824,11 +824,7 @@ fn render_pane(
         return None;
     }
 
-    let bar_w = (4.0 * theme.scale).round().max(2.0);
-    let bar_margin = (2.0 * theme.scale).round().max(1.0);
-    let bar_x = pane.outer_x + pane.outer_w - bar_w - bar_margin;
-    let track_y = pane.y;
-    let track_h = (theme.term_h - pane.y * 2.0).max(0.0);
+    let (bar_x, bar_w, track_y, track_h) = scrollbar_track(&pane, theme.term_h, theme.scale);
     let total_history = snapshot.cold_lines.saturating_add(snapshot.hot_lines);
     if let Some((thumb_y, thumb_h)) = scrollbar_thumb_rect(
         track_y,
@@ -1239,7 +1235,39 @@ fn render_close_prompt(
     });
 }
 
-fn scrollbar_thumb_rect(
+/// Scrollbar geometry shared by painting and mouse dragging: `(x, width, track_y, track_h)`.
+pub(super) fn scrollbar_track(pane: &PaneRect, term_h: f32, scale: f32) -> (f32, f32, f32, f32) {
+    let bar_w = (4.0 * scale).round().max(2.0);
+    let bar_margin = (2.0 * scale).round().max(1.0);
+    let bar_x = pane.outer_x + pane.outer_w - bar_w - bar_margin;
+    (bar_x, bar_w, pane.y, (term_h - pane.y * 2.0).max(0.0))
+}
+
+fn scrollbar_thumb_h(track_h: f32, scale: f32, rows: usize, total_history: usize) -> f32 {
+    let total_lines = (total_history + rows).max(1) as f32;
+    let visible_ratio = (rows as f32 / total_lines).clamp(0.0, 1.0);
+    let min_thumb_h = (24.0 * scale).min(track_h);
+    (track_h * visible_ratio).max(min_thumb_h).min(track_h)
+}
+
+/// Scroll offset for a thumb whose top edge is at `thumb_y`; inverse of `scrollbar_thumb_rect`.
+pub(super) fn scrollbar_offset_for_thumb_y(
+    thumb_y: f32,
+    track_y: f32,
+    track_h: f32,
+    scale: f32,
+    rows: usize,
+    total_history: usize,
+) -> usize {
+    let max_travel = (track_h - scrollbar_thumb_h(track_h, scale, rows, total_history)).max(0.0);
+    if max_travel <= 0.0 {
+        return 0;
+    }
+    let frac_from_top = ((thumb_y - track_y) / max_travel).clamp(0.0, 1.0);
+    ((1.0 - frac_from_top) * total_history as f32).round() as usize
+}
+
+pub(super) fn scrollbar_thumb_rect(
     track_y: f32,
     track_h: f32,
     scale: f32,
@@ -1250,10 +1278,7 @@ fn scrollbar_thumb_rect(
     if scroll_offset == 0 || total_history == 0 || track_h <= 0.0 {
         return None;
     }
-    let total_lines = (total_history + rows).max(1) as f32;
-    let visible_ratio = (rows as f32 / total_lines).clamp(0.0, 1.0);
-    let min_thumb_h = (24.0 * scale).min(track_h);
-    let thumb_h = (track_h * visible_ratio).max(min_thumb_h).min(track_h);
+    let thumb_h = scrollbar_thumb_h(track_h, scale, rows, total_history);
     let max_travel = (track_h - thumb_h).max(0.0);
     let frac_from_top = 1.0 - (scroll_offset.min(total_history) as f32 / total_history as f32);
     let thumb_y = track_y + max_travel * frac_from_top;
@@ -1535,6 +1560,22 @@ mod tests {
     #[test]
     fn scrollbar_thumb_tracks_offset_and_hides_at_bottom() {
         assert_eq!(scrollbar_thumb_rect(10.0, 200.0, 1.0, 24, 100, 0), None);
+        // Dragging inverts the thumb position back to the same offset.
+        for off in [1, 37, 50, 99, 100] {
+            let (y, _) = scrollbar_thumb_rect(10.0, 200.0, 1.0, 24, 100, off).expect("thumb");
+            assert_eq!(
+                scrollbar_offset_for_thumb_y(y, 10.0, 200.0, 1.0, 24, 100),
+                off
+            );
+        }
+        assert_eq!(
+            scrollbar_offset_for_thumb_y(-50.0, 10.0, 200.0, 1.0, 24, 100),
+            100
+        );
+        assert_eq!(
+            scrollbar_offset_for_thumb_y(999.0, 10.0, 200.0, 1.0, 24, 100),
+            0
+        );
         assert_eq!(scrollbar_thumb_rect(10.0, 200.0, 1.0, 24, 0, 5), None);
 
         let (top_y, top_h) =

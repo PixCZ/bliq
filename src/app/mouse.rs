@@ -13,7 +13,9 @@ use crate::terminal::{PaneSide, PointerShape};
 
 use super::QuakeApp;
 use super::input::to_keymap_mods;
-use super::render::px_to_pane_cell;
+use super::render::{
+    px_to_pane_cell, scrollbar_offset_for_thumb_y, scrollbar_thumb_rect, scrollbar_track,
+};
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
 
@@ -151,6 +153,11 @@ impl QuakeApp {
         let hovered = layout.hit_pane(x);
         let mods = to_keymap_mods(self.modifiers);
 
+        if let Some((side, grab)) = self.scrollbar_drag {
+            self.scroll_thumb_to(side, y - grab);
+            return;
+        }
+
         if self.dragging_selection {
             if self.hovered_link.take().is_some() {
                 self.request_redraw();
@@ -221,6 +228,72 @@ impl QuakeApp {
         }
     }
 
+    /// Starts dragging the scrollbar when a press lands on its strip (visible only while scrolled
+    /// up). Pressing the track off the thumb centres the thumb on the cursor first.
+    fn begin_scrollbar_drag(&mut self, px: f32, py: f32) -> bool {
+        let Some((layout, _, _, scale)) = self.current_layout(self.tabs.is_active_split()) else {
+            return false;
+        };
+        if py >= layout.term_h {
+            return false;
+        }
+        let side = layout.hit_pane(px).side;
+        let pane = layout.pane_rect_for(side);
+        let (bar_x, bar_w, track_y, track_h) = scrollbar_track(&pane, layout.term_h, scale);
+        // Wider than the painted 4px bar so it is easy to grab.
+        let grab_w = bar_w + (8.0 * scale).round();
+        if px < bar_x + bar_w - grab_w || px > pane.outer_x + pane.outer_w {
+            return false;
+        }
+        let Some(tab) = self.tabs.active_pane_mut(side) else {
+            return false;
+        };
+        let (total_history, offset) = tab.scroll_metrics();
+        let Some((thumb_y, thumb_h)) = scrollbar_thumb_rect(
+            track_y,
+            track_h,
+            scale,
+            usize::from(pane.rows),
+            total_history,
+            offset,
+        ) else {
+            return false;
+        };
+        let grab = if py >= thumb_y && py <= thumb_y + thumb_h {
+            py - thumb_y
+        } else {
+            thumb_h / 2.0
+        };
+        self.scrollbar_drag = Some((side, grab));
+        self.scroll_thumb_to(side, py - grab);
+        true
+    }
+
+    fn scroll_thumb_to(&mut self, side: PaneSide, thumb_y: f32) {
+        let Some((layout, _, _, scale)) = self.current_layout(self.tabs.is_active_split()) else {
+            return;
+        };
+        let pane = layout.pane_rect_for(side);
+        let (_, _, track_y, track_h) = scrollbar_track(&pane, layout.term_h, scale);
+        let Some(tab) = self.tabs.active_pane_mut(side) else {
+            return;
+        };
+        let (total_history, offset) = tab.scroll_metrics();
+        let target = scrollbar_offset_for_thumb_y(
+            thumb_y,
+            track_y,
+            track_h,
+            scale,
+            usize::from(pane.rows),
+            total_history,
+        );
+        let delta = target as i64 - offset as i64;
+        if delta != 0 {
+            tab.scroll_lines(delta.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+            self.request_redraw();
+        }
+    }
+
     /// Shows the right-click menu with labels matching the current tab and window state.
     pub(super) fn open_context_menu(&mut self) {
         #[cfg(target_os = "macos")]
@@ -261,6 +334,14 @@ impl QuakeApp {
         {
             self.apply_ui_action(event_loop, action);
             return;
+        }
+
+        if button == WinitMouseButton::Left {
+            match state {
+                ElementState::Released if self.scrollbar_drag.take().is_some() => return,
+                ElementState::Pressed if self.begin_scrollbar_drag(px, py) => return,
+                _ => {}
+            }
         }
 
         let is_split = self.tabs.is_active_split();
